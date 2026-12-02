@@ -50,10 +50,12 @@ so the ring fills and the qdisc holds a backlog. The default is 0.
 
 `--coal-usecs "C ..."` sets the BQL `coal_usecs` of every txq of both
 ends: a number of microseconds, `-` for the kernel default, or `off`.
-`off` keeps the default `coal_usecs` but raises `limit_min` to 1024
-packets. BQL then still counts and coalesces, but never stops the txq,
-which shows its overhead alone. All values run in the same boot, in a
-new order for every run. Kernels without BQL coalescing on veth run once
+`off` keeps the default `coal_usecs` but raises `limit_min` to 100000
+packets. BQL then still counts every packet, but never stops the txq,
+which shows the cost of the counting alone. With a limit that high the
+coalescing reads the clock only every 8192 completions, so it passes
+them to DQL far less often. All values run in the same boot, in a new
+order for every run. Kernels without BQL coalescing on veth run once
 with `-`.
 
 A local sender's skbs count against its socket until the peer frees or

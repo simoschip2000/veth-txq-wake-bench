@@ -19,8 +19,7 @@
 # --nrules N puts N iptables rules into the peer netns, which slows down
 # the consumer. --coal-usecs sets the BQL coal_usecs of every txq, in a
 # new order for every run. "off" keeps the default coal_usecs but raises
-# limit_min to 1024 packets, so that BQL counts and coalesces but never
-# stops the txq.
+# limit_min to 100000 packets, so that BQL counts but never stops the txq.
 #
 # --proto limits --iperf to TCP or UDP. --sockbuf raises the socket buffer
 # limits net.core.wmem_max and rmem_max and gives every iperf3 socket
@@ -46,9 +45,10 @@ NAPI="threaded softirq"
 NRULES=0
 COAL_USECS=-
 # limit_min for --coal-usecs off. veth counts BQL in packets, and the ring
-# holds 256, so even with the completions that coalescing holds back the
-# inflight stays far below it.
-BQL_OFF_LIMIT=1024
+# holds 256, so the inflight never gets near it. With a limit this high
+# dql_completed_batched() reads the clock only every 8192 completions, so
+# it also passes them to DQL far less often than with its own limit.
+BQL_OFF_LIMIT=100000
 RUNS=1
 QUEUES=1
 STREAMS=
