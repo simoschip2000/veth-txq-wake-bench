@@ -14,6 +14,11 @@
 # of every run the peer's NAPI is deleted and re-added under traffic, and
 # ping must still get through.
 #
+# --proto limits --iperf to TCP or UDP. --sockbuf raises the socket buffer
+# limits net.core.wmem_max and rmem_max and gives every iperf3 socket
+# buffers of that size (iperf3 -w). Without it iperf3 keeps the defaults,
+# where a single UDP stream rarely fills the ring.
+#
 # --queues N gives the pair N queues, an mq root with --qdisc per queue and
 # one pktgen thread per queue. --streams S runs S iperf3 clients and
 # servers, by default one per queue.
@@ -33,6 +38,10 @@ NAPI="threaded softirq"
 RUNS=1
 QUEUES=1
 STREAMS=
+PROTO="tcp udp"
+SOCKBUF=
+OLD_WMEM_MAX=
+OLD_RMEM_MAX=
 PKT_SIZE=64
 LABEL=$(uname -r)
 CSV=
@@ -71,6 +80,9 @@ Usage: $0 [options]
   --label STR         kernel name in the results (default uname -r)
   --csv FILE          append one line per run to FILE
   --iperf             iperf3 throughput instead of pktgen
+  --proto "P ..."     iperf3 protocols, tcp and/or udp (default "$PROTO")
+  --sockbuf BYTES     raise net.core.wmem_max and rmem_max to BYTES and
+                      use iperf3 -w BYTES (the kernel doubles it)
   --stress            stress check instead of benchmark
   --summary FILE      print the averages of a CSV file and exit
 EOF
@@ -314,6 +326,13 @@ teardown() {
 	ip netns del "$NS" 2>/dev/null
 }
 
+# Undo --sockbuf, which changes global limits
+restore_sockbuf() {
+	[ -n "$OLD_WMEM_MAX" ] && sysctl -q -w net.core.wmem_max="$OLD_WMEM_MAX"
+	[ -n "$OLD_RMEM_MAX" ] && sysctl -q -w net.core.rmem_max="$OLD_RMEM_MAX"
+	return 0
+}
+
 dmesg_mark() {
 	DMESG_LINES=$(dmesg | wc -l)
 }
@@ -540,9 +559,10 @@ iperf_one() {
 	done
 	sleep 0.5
 	dmesg_mark
-	for proto in tcp udp; do
+	for proto in $PROTO; do
 		opts=
 		[ $proto = udp ] && opts="-u -b 0 -l 64"
+		[ -n "$SOCKBUF" ] && opts="$opts -w $SOCKBUF"
 		rq0=$(qdisc_requeues)
 		pids=()
 		rm -f "$TMP"/out*
@@ -662,6 +682,8 @@ while [ $# -gt 0 ]; do
 	--label)	LABEL=$2; shift ;;
 	--csv)		CSV=$2; shift ;;
 	--iperf)	MODE=iperf ;;
+	--proto)	PROTO=$2; shift ;;
+	--sockbuf)	SOCKBUF=$2; shift ;;
 	--stress)	MODE=stress ;;
 	--summary)	summary "$2"; exit ;;
 	*)		usage ;;
@@ -675,6 +697,14 @@ for n in $NAPI; do
 	*) die "--napi: unknown mode $n" ;;
 	esac
 done
+for p in $PROTO; do
+	case $p in
+	tcp|udp) ;;
+	*) die "--proto: unknown protocol $p" ;;
+	esac
+done
+[ -z "$SOCKBUF" ] || [[ "$SOCKBUF" =~ ^[0-9]+$ ]] || die "--sockbuf: not a number of bytes"
+[ -z "$SOCKBUF" ] || [ "$MODE" = iperf ] || die "--sockbuf needs --iperf"
 [ "$(id -u)" -eq 0 ] || die "must run as root"
 for c in ip tc ethtool ping modprobe pgrep taskset; do
 	command -v $c >/dev/null || die "$c not found"
@@ -690,10 +720,16 @@ fi
 [ "$PIN" -eq 1 ] || [ "$(nproc)" -ge $((CPU_TX + QUEUES)) ] ||
 	die "$QUEUES pktgen threads need $((CPU_TX + QUEUES)) CPUs"
 TMP=$(mktemp -d) || die "mktemp failed"
-trap 'teardown; rm -rf "$TMP"' EXIT
+trap 'teardown; restore_sockbuf; rm -rf "$TMP"' EXIT
 teardown
+if [ -n "$SOCKBUF" ]; then
+	OLD_WMEM_MAX=$(sysctl -n net.core.wmem_max)
+	OLD_RMEM_MAX=$(sysctl -n net.core.rmem_max)
+	sysctl -q -w net.core.wmem_max="$SOCKBUF" net.core.rmem_max="$SOCKBUF" ||
+		die "cannot set net.core.wmem_max and rmem_max"
+fi
 
 [ "$MODE" = stress ] && PIN=0
-echo "kernel $(uname -r), $(nproc) CPUs, $QDISC, ${DURATION}s per run, pinning $([ "$PIN" -eq 1 ] && echo on || echo off)"
+echo "kernel $(uname -r), $(nproc) CPUs, $QDISC, ${DURATION}s per run, pinning $([ "$PIN" -eq 1 ] && echo on || echo off)${SOCKBUF:+, socket buffers $SOCKBUF}"
 $MODE
 exit $FAIL

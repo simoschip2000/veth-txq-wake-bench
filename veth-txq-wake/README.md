@@ -2,7 +2,8 @@
 
 `patches/` holds the series
 "[PATCH net-next 0/3] veth: earlier txq wake and stop under backpressure",
-on net-next 612848d37e68.
+on net-next 612848d37e68, posted upstream at
+<https://lore.kernel.org/netdev/20261125152311.805325-1-simon.schippers@tu-dortmund.de/T/#u>.
 
 ## Runs
 
@@ -14,6 +15,12 @@ The numbers in the commit messages come from these runs, started with
     ./vng.sh --boots 40 --cpus 6 --host-cpus 8-15 BASE WAKE FULL -- \
         --iperf --streams 2 --duration 10
     ./vng.sh --memory 4G --host-cpus 8-15 DEBUG -- --stress --duration 120
+
+A single UDP stream with larger socket buffers, see the main README for
+why the defaults leave the ring mostly empty with one UDP stream:
+
+    ./vng.sh --boots 10 --host-cpus 8-15 BASE FULL -- --iperf --proto udp \
+        --sockbuf 8388608 --duration 10
 
 BASE is a build of net-next c2621b518b38, WAKE adds patches 1-2 and FULL
 patches 1-3, all from the same config. DEBUG is a KASAN and lockdep build

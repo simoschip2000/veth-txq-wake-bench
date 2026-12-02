@@ -6,7 +6,9 @@ and checked by the author.
 Benchmark and stress check for veth with a qdisc, written for the veth
 series that changes how the NAPI consumer wakes the sender's txq and how
 the sender stops it. The patches of that series and the runs for its
-numbers are in [veth-txq-wake/](veth-txq-wake/).
+numbers are in [veth-txq-wake/](veth-txq-wake/). The series is posted
+upstream at
+<https://lore.kernel.org/netdev/20261125152311.805325-1-simon.schippers@tu-dortmund.de/T/#u>.
 
 | File            | Description                                                     |
 |-----------------|-----------------------------------------------------------------|
@@ -30,6 +32,18 @@ It has three modes:
   deletion with packets in flight
 
 `--napi` limits the benchmark and iperf modes to threaded or softirq NAPI.
+`--proto` limits `--iperf` to TCP or UDP.
+
+A local sender's skbs count against its socket until the peer frees or
+orphans them, also while they wait in the qdisc and the ptr_ring. iperf3
+sets no socket buffer by default, so a UDP socket gets
+`net.core.wmem_default`, 212992 bytes, which is room for only about 256
+small skbs, the size of the ring alone. A single UDP stream then rarely
+fills the ring and measures the socket limit instead. `--sockbuf BYTES`
+raises `net.core.wmem_max` and `rmem_max` to BYTES and passes `-w BYTES`
+to iperf3, which sets the send and receive buffers of both ends; the
+kernel doubles the value. With TCP, `-w` also turns off the buffer
+autotuning. pktgen skbs have no socket and are not affected.
 
 At the end of every benchmark and iperf run the peer's NAPI is deleted and
 re-added under a pktgen flood (GRO off and on, peer down and up), and ping
