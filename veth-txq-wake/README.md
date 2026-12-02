@@ -22,6 +22,19 @@ why the defaults leave the ring mostly empty with one UDP stream:
     ./vng.sh --boots 10 --host-cpus 8-15 BASE FULL -- --iperf --proto udp \
         --sockbuf 8388608 --duration 10
 
+It gave, over 10 boots per kernel with 95% confidence intervals:
+
+    UDP, 1 stream, -w 8 MiB    BASE          FULL           requeues
+    noqueue, softirq           179 Mbit/s    -0.4 ±1.0%     0 -> 0
+    fq_codel, softirq          168 Mbit/s    -0.7 ±2.4%     0 -> 0
+    fq_codel, threaded         363 Mbit/s    +0.8 ±1.0%   926 -> 16
+
+With the default buffers, in the iperf3 run above, BASE gave 362 Mbit/s
+with fq_codel and threaded NAPI, 14 requeues and 0.15% UDP loss. The
+larger buffers remove the loss, but the throughput stays the same and the
+ring still rarely fills. So a single 64 byte UDP sender looks limited by
+its own send path rather than by its socket buffer.
+
 BASE is a build of net-next c2621b518b38, WAKE adds patches 1-2 and FULL
 patches 1-3, all from the same config. DEBUG is a KASAN and lockdep build
 of BASE or FULL.
