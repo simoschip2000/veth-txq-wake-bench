@@ -3,12 +3,19 @@
 The code in this repository was written with Claude Code (Claude Opus 5.5)
 and checked by the author.
 
-Benchmark and stress check for veth with a qdisc, written for the veth
-series that changes how the NAPI consumer wakes the sender's txq and how
-the sender stops it. The patches of that series and the runs for its
-numbers are in [veth-txq-wake/](veth-txq-wake/). The series is posted
-upstream at
-<https://lore.kernel.org/netdev/20261125152311.805325-1-simon.schippers@tu-dortmund.de/T/#u>.
+Benchmark and stress check for veth with a qdisc, written for two veth
+series:
+
+- the series that changes how the NAPI consumer wakes the sender's txq
+  and how the sender stops it, in [veth-txq-wake/](veth-txq-wake/) with
+  its patches and the runs for its numbers. It is posted upstream at
+  <https://lore.kernel.org/netdev/20261125152311.805325-1-simon.schippers@tu-dortmund.de/T/#u>
+  and merged in net-next.
+- the series that adds Byte Queue Limits (BQL) to veth, in
+  [veth-bql/](veth-bql/). Its earlier versions were measured with
+  `veth_bql.sh` from
+  [veth-backpressure-performance-testing](https://github.com/simoschip2000/veth-backpressure-performance-testing),
+  which this repository replaces.
 
 | File            | Description                                                     |
 |-----------------|-----------------------------------------------------------------|
@@ -19,20 +26,35 @@ upstream at
 
 `veth_bench.sh` creates a veth pair with GRO on and TSO off, so every
 packet takes the NAPI ptr_ring path. When the ring is full, veth stops
-the sender's txq and its NAPI wakes it again. pktgen floods the qdisc.
+the sender's txq and its NAPI wakes it again. pktgen floods the qdisc,
+and ping measures the latency through the same qdisc, 100 times per
+second. On kernels with BQL on veth, its `limit` and `inflight` are
+sampled from sysfs 10 times per second.
 
 It has three modes:
 
 - benchmark (default): pktgen flood with threaded and softirq NAPI,
-  goodput, qdisc drops and requeues
+  goodput, ping RTT, qdisc drops and requeues
 - `--iperf`: iperf3 TCP and 64 byte UDP throughput with noqueue in
   softirq NAPI and with the qdisc in softirq and threaded NAPI. Also the
-  sender rate, UDP loss and TCP retransmits
-- `--stress`: qdisc, channel and NAPI changes under traffic, then link
-  deletion with packets in flight
+  sender rate, UDP loss, TCP retransmits and ping RTT
+- `--stress`: qdisc, channel, NAPI and BQL `coal_usecs` changes under
+  traffic, then link deletion with packets in flight
 
 `--napi` limits the benchmark and iperf modes to threaded or softirq NAPI.
 `--proto` limits `--iperf` to TCP or UDP.
+
+`--nrules "N ..."` puts N iptables rules into the peer netns, each of
+which every packet to the peer has to pass. That slows down the consumer,
+so the ring fills and the qdisc holds a backlog. The default is 0.
+
+`--coal-usecs "C ..."` sets the BQL `coal_usecs` of every txq of both
+ends: a number of microseconds, `-` for the kernel default, or `off`.
+`off` keeps the default `coal_usecs` but raises `limit_min` to 1024
+packets. BQL then still counts and coalesces, but never stops the txq,
+which shows its overhead alone. All values run in the same boot, in a
+new order for every run. Kernels without BQL coalescing on veth run once
+with `-`.
 
 A local sender's skbs count against its socket until the peer frees or
 orphans them, also while they wait in the qdisc and the ptr_ring. iperf3
@@ -70,9 +92,10 @@ share its qdisc, ring and NAPI, so the ring fills with softirq NAPI too:
 ./vng.sh --cpus 6 --host-cpus 8-15 ~/base ~/wake -- --iperf --streams 2
 ```
 
-It needs only bash, iproute2, ethtool, ping, procps, util-linux and a
-kernel with `CONFIG_VETH`, `CONFIG_NET_PKTGEN` and the qdisc under test.
-`--iperf` also needs iperf3.
+It needs only bash, iproute2, ethtool, ping, procps, util-linux,
+coreutils and a kernel with `CONFIG_VETH`, `CONFIG_NET_PKTGEN` and the
+qdisc under test. `--iperf` also needs iperf3, and `--nrules` iptables
+and a kernel with `CONFIG_IP_NF_IPTABLES` and `CONFIG_IP_NF_FILTER`.
 
 ## In a VM
 
@@ -81,6 +104,7 @@ Copy `veth_bench.sh` into the VM and run it as root:
 ```bash
 ./veth_bench.sh                                 # fq_codel, 20 s
 ./veth_bench.sh --runs 5 --napi threaded --csv out.csv
+./veth_bench.sh --napi threaded --nrules "0 1000" --coal-usecs "off 50 100"
 ./veth_bench.sh --iperf --duration 10 --runs 5 --csv iperf.csv
 ./veth_bench.sh --stress
 ./veth_bench.sh --summary out.csv
@@ -178,18 +202,24 @@ One line per run:
 |--------------|--------------------------------------------------------------|
 | q            | queues of the veth pair                                      |
 | s            | iperf3 streams                                               |
+| nrules       | iptables rules in the peer netns                             |
+| coal         | BQL `coal_usecs`, `off` for no BQL limit, `-` without BQL coalescing or without a qdisc |
 | pps          | packets received by the peer per second (goodput)            |
+| avg ms, p99 ms | ping RTT through the loaded qdisc                          |
+| loss%        | ping loss                                                    |
 | drops        | qdisc drops during `--duration`                              |
 | requeues     | qdisc requeues during `--duration`, skbs that went back to the qdisc, counted per GSO segment |
 | Mbit/s       | iperf3 receiver throughput, summed over all streams          |
 | tx Mbit/s    | iperf3 sender throughput, summed over all streams            |
 | lost%        | iperf3 UDP datagrams lost                                    |
 | retr         | iperf3 TCP retransmits                                       |
+| lim50/95, inf50/95 | BQL limit and inflight in packets, percentiles, summed over the queues |
 
-`--summary` gives the mean per kernel and the difference to the first
-kernel in the file with a 95% confidence interval (Welch). Each boot
-counts as one sample when both kernels have two or more boots, otherwise
-each run does. Throughput moves by a few percent with nothing but the
+`--summary` gives the mean per kernel and `coal_usecs` and the difference
+to the first line of each table with a 95% confidence interval (Welch).
+The lines are in the order the kernels first appear in the file, each
+with `-`, `off` and then rising `coal_usecs`. Each boot counts as one
+sample when both lines have two or more boots, otherwise each run does. Throughput moves by a few percent with nothing but the
 code layout of a kernel, as a change in one file can move all code linked
 after it. So compare many alternating boots, and distrust differences of
 1 to 2%.

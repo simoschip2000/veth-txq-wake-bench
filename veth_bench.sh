@@ -6,13 +6,21 @@
 #
 # Sets up a veth pair with GRO on and TSO off, so that every packet takes
 # the NAPI ptr_ring path. When the ring is full, veth stops the txq of the
-# sender and its NAPI wakes it again. pktgen floods the qdisc of veth_tw0.
+# sender and its NAPI wakes it again. pktgen floods the qdisc of veth_tw0,
+# and ping measures the latency through the same qdisc, 100 times per
+# second. On kernels with BQL on veth its limit and inflight are sampled.
 #
-# Every --napi mode is run --runs times and gives one result line.
-# --iperf measures iperf3 TCP and 64 byte UDP throughput instead, with
-# noqueue in softirq NAPI and with --qdisc in each --napi mode. At the end
-# of every run the peer's NAPI is deleted and re-added under traffic, and
-# ping must still get through.
+# Every combination of --napi mode, --nrules and --coal-usecs is run
+# --runs times and gives one result line. --iperf measures iperf3 TCP and
+# 64 byte UDP throughput instead, with noqueue in softirq NAPI and with
+# --qdisc in each --napi mode. At the end of every run the peer's NAPI is
+# deleted and re-added under traffic, and ping must still get through.
+#
+# --nrules N puts N iptables rules into the peer netns, which slows down
+# the consumer. --coal-usecs sets the BQL coal_usecs of every txq, in a
+# new order for every run. "off" keeps the default coal_usecs but raises
+# limit_min to 1024 packets, so that BQL counts and coalesces but never
+# stops the txq.
 #
 # --proto limits --iperf to TCP or UDP. --sockbuf raises the socket buffer
 # limits net.core.wmem_max and rmem_max and gives every iperf3 socket
@@ -23,8 +31,8 @@
 # one pktgen thread per queue. --streams S runs S iperf3 clients and
 # servers, by default one per queue.
 #
-# --stress changes qdisc, channels and the peer's NAPI under traffic, then
-# deletes the link with packets in flight.
+# --stress changes qdisc, channels, the peer's NAPI and, with BQL on veth,
+# coal_usecs under traffic, then deletes the link with packets in flight.
 #
 # All modes fail on a stall or a kernel BUG/WARNING.
 
@@ -35,6 +43,12 @@ exec 2>&1
 DURATION=20
 QDISC=fq_codel
 NAPI="threaded softirq"
+NRULES=0
+COAL_USECS=-
+# limit_min for --coal-usecs off. veth counts BQL in packets, and the ring
+# holds 256, so even with the completions that coalescing holds back the
+# inflight stays far below it.
+BQL_OFF_LIMIT=1024
 RUNS=1
 QUEUES=1
 STREAMS=
@@ -56,6 +70,8 @@ PG=/proc/net/pktgen
 TMP=
 BOOT=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
 PG_PID=
+PING_PID=
+SAMPLER=
 FAIL=0
 
 # CPUs when pinned, for N queues and S iperf3 streams: ping and the NAPI
@@ -71,6 +87,9 @@ Usage: $0 [options]
   --duration SEC      traffic time per run (default $DURATION)
   --qdisc NAME        qdisc on both ends (default $QDISC)
   --napi "MODE ..."   threaded and/or softirq NAPI (default "$NAPI")
+  --nrules "N ..."    iptables rules in the peer netns (default $NRULES)
+  --coal-usecs "C .." BQL coal_usecs: a number, - for the kernel default
+                      or off for no BQL limit (default $COAL_USECS)
   --runs N            runs of every combination (default $RUNS)
   --queues N          queues and pktgen threads (default 1)
   --streams N         iperf3 streams, each with its own client and server
@@ -98,9 +117,11 @@ nsx() {
 	ip netns exec "$NS" "$@"
 }
 
-# Mean of every metric per kernel, and the difference to the first kernel
-# in the file with its 95% confidence interval (Welch). The boots are the
-# samples when both sides have two or more, else the runs.
+# Mean of every metric per kernel and coal_usecs, and the difference to the
+# first line of its table with its 95% confidence interval (Welch). The
+# lines are in the order the kernels first appear, each with -, off and
+# then rising coal_usecs. The boots are the samples when both sides have
+# two or more, else the runs.
 summary() {
 	[ -s "$1" ] || die "no results in $1"
 	awk -F, '
@@ -125,12 +146,24 @@ summary() {
 		return df <= 60 ? 2.0 : df <= 120 ? 1.98 : 1.96
 	}
 	function fmt(name, x) {
+		if (name ~ /_ms$/)
+			return sprintf("%.3f", x)
 		if (name ~ /_pct$/)
 			return sprintf("%.2f", x)
 		return sprintf("%.0f", x)
 	}
+	# Sort key of a line: kernel, then coal_usecs -, off, 0, 1, ...
+	function rank(v,    kv, r) {
+		split(v, kv, FS)
+		r = kord[kv[1]] * 1000000
+		if (kv[2] == "off")
+			r += 1
+		else if (kv[2] ~ /^[0-9]+$/)
+			r += 2 + kv[2]
+		return r
+	}
 	BEGIN {
-		split("pps mbps tx_mbps udp_lost_pct tcp_retr requeues", want, " ")
+		split("pps mbps tx_mbps udp_lost_pct tcp_retr rtt_avg_ms rtt_p99_ms loss_pct limit_p50 inflight_p50 requeues", want, " ")
 		split("12.706 4.303 3.182 2.776 2.571 2.447 2.365 2.306 2.262 2.228 " \
 		      "2.201 2.179 2.160 2.145 2.131 2.120 2.110 2.101 2.093 2.086 " \
 		      "2.080 2.074 2.069 2.064 2.060 2.056 2.052 2.048 2.045 2.042", tt, " ")
@@ -142,13 +175,17 @@ summary() {
 		for (j = 1; j in want; j++)
 			if (want[j] in col)
 				mc[++nm] = col[want[j]]
+		cc = ("coal_usecs" in col) ? col["coal_usecs"] : 0
 		next
 	}
 	{
 		g = $2
 		for (i = 3; i < col["run"]; i++)
-			g = g " " name[i] "=" $i
-		v = $1
+			if (i != cc)
+				g = g " " name[i] "=" $i
+		v = cc ? $1 FS $cc : $1
+		if (!($1 in kord))
+			kord[$1] = ++nk
 		if (!((g, v) in seen)) {
 			seen[g, v]; nv[g]++; vo[g, nv[g]] = v
 			if (!(g in gseen)) { gseen[g]; go[++ng] = g }
@@ -171,14 +208,26 @@ summary() {
 	END {
 		for (gi = 1; gi <= ng; gi++) {
 			g = go[gi]
-			printf "%s\n  %-20s %5s %4s", g, "kernel", "boots", "runs"
+			for (si = 2; si <= nv[g]; si++) {
+				sv = vo[g, si]; sr = rank(sv)
+				for (sj = si - 1; sj >= 1 && rank(vo[g, sj]) > sr; sj--)
+					vo[g, sj + 1] = vo[g, sj]
+				vo[g, sj + 1] = sv
+			}
+			printf "%s\n  %-20s", g, "kernel"
+			if (cc)
+				printf " %5s", "coal"
+			printf " %5s %4s", "boots", "runs"
 			for (j = 1; j <= nm; j++)
 				printf "  %-22s", name[mc[j]]
 			printf "\n"
 			ref = vo[g, 1]
 			for (vi = 1; vi <= nv[g]; vi++) {
-				v = vo[g, vi]
-				printf "  %-20s %5d %4d", v, boots[g, v], runs[g, v]
+				v = vo[g, vi]; split(v, kv, FS)
+				printf "  %-20s", kv[1]
+				if (cc)
+					printf " %5s", kv[2]
+				printf " %5d %4d", boots[g, v], runs[g, v]
 				for (j = 1; j <= nm; j++) {
 					k = g SUBSEP v SUBSEP j; r = g SUBSEP ref SUBSEP j
 					if (!rn[k]) { printf "  %-22s", "-"; continue }
@@ -204,7 +253,7 @@ summary() {
 			}
 			printf "\n"
 		}
-		printf "Differences are to the first kernel with a 95%% confidence interval.\n"
+		printf "Differences are to the first line of each table with a 95%% confidence interval.\n"
 	}' "$1"
 }
 
@@ -217,6 +266,40 @@ csv_header() {
 	else
 		echo "$1" > "$CSV"
 	fi
+}
+
+# Value at percentile $3 of column $2 in file $1, nearest rank
+pct() {
+	awk -v c="$2" '{ print $c }' "$1" | sort -n |
+		awk -v p="$3" '{ a[NR] = $1 } END {
+			if (!NR) exit
+			i = int(NR * p / 100 + 0.999); if (i < 1) i = 1
+			print a[i]
+		}'
+}
+
+# Ping 100 times per second for $1 seconds into $TMP/ping
+ping_start() {
+	if [ "$PIN" -eq 1 ]; then
+		taskset -c $CPU_PING ping -n -i 0.01 -w "$1" "$IP_B"
+	else
+		ping -n -i 0.01 -w "$1" "$IP_B"
+	fi > "$TMP/ping" 2>&1 &
+	PING_PID=$!
+}
+
+ping_wait() {
+	[ -n "$PING_PID" ] || return 0
+	wait "$PING_PID"
+	PING_PID=
+}
+
+# Sets RTT_AVG, RTT_P99 and LOSS from $TMP/ping
+ping_stats() {
+	sed -n 's/.*time=\([0-9.]*\).*/\1/p' "$TMP/ping" > "$TMP/rtt"
+	RTT_AVG=$(awk '{ s += $1 } END { if (NR) printf "%.3f", s / NR }' "$TMP/rtt")
+	RTT_P99=$(pct "$TMP/rtt" 1 99)
+	LOSS=$(sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' "$TMP/ping")
 }
 
 pg() {
@@ -263,6 +346,70 @@ pktgen_stop() {
 	echo reset > "$PG/pgctrl" 2>/dev/null
 }
 
+# Sample BQL limit and inflight 10 times per second, summed over the TX
+# queues, into $TMP/bql. Empty if veth has no BQL.
+sampler_start() {
+	local d=/sys/class/net/$A/queues
+
+	: > "$TMP/bql"
+	[ -r "$d/tx-0/byte_queue_limits/inflight" ] || return 0
+	while :; do
+		sl=0; si=0
+		for q in "$d"/tx-*/byte_queue_limits; do
+			read -r l < "$q/limit" && read -r i < "$q/inflight" &&
+				sl=$((sl + l)) && si=$((si + i))
+		done
+		echo "$sl $si"
+		sleep 0.1
+	done > "$TMP/bql" 2>/dev/null &
+	SAMPLER=$!
+}
+
+sampler_stop() {
+	[ -n "$SAMPLER" ] || return 0
+	kill "$SAMPLER" 2>/dev/null
+	wait "$SAMPLER" 2>/dev/null
+	SAMPLER=
+}
+
+# Sets LIM50, LIM95, INF50 and INF95 from $TMP/bql
+bql_stats() {
+	LIM50=$(pct "$TMP/bql" 1 50); LIM95=$(pct "$TMP/bql" 1 95)
+	INF50=$(pct "$TMP/bql" 2 50); INF95=$(pct "$TMP/bql" 2 95)
+}
+
+# usage: bql_write <file> <value>, on all TX queues of both ends
+bql_write() {
+	local f
+
+	for f in /sys/class/net/$A/queues/tx-*/byte_queue_limits/$1; do
+		echo "$2" > "$f" || return 1
+	done 2>/dev/null
+	nsx sh -c "for f in /sys/class/net/$B/queues/tx-*/byte_queue_limits/$1; do
+		echo $2 > \$f || exit 1; done" 2>/dev/null
+}
+
+# usage: set_coal <usecs|-|off>
+set_coal() {
+	case $1 in
+	-)	return 0 ;;
+	off)	bql_write limit_min "$BQL_OFF_LIMIT" ;;
+	*)	bql_write coal_usecs "$1" ;;
+	esac
+}
+
+# The coal_usecs of the run: off, the value of txq 0, or - without
+# coalescing in the kernel
+get_coal() {
+	local f=/sys/class/net/$A/queues/tx-0/byte_queue_limits
+
+	if [ "$1" = off ]; then
+		echo off
+	else
+		cat "$f/coal_usecs" 2>/dev/null || echo -
+	fi
+}
+
 # Each NAPI thread on its CPU. Threads come and go with threaded NAPI.
 pin_napi() {
 	local t c=$CPU_NAPI
@@ -291,9 +438,9 @@ set_qdisc() {
 	done
 }
 
-# usage: setup <queues> <threaded|softirq> [qdisc]
+# usage: setup <queues> <threaded|softirq> <nrules> <coal_usecs> [qdisc]
 setup() {
-	local qdisc=${3:-$QDISC} threaded=0
+	local qdisc=${5:-$QDISC} threaded=0 i
 
 	[ "$2" = threaded ] && threaded=1
 	ip netns add "$NS" || die "cannot create netns"
@@ -314,10 +461,24 @@ setup() {
 
 	set_qdisc "$A" "$qdisc" || die "cannot install $qdisc"
 	set_qdisc "$B" "$qdisc" "$NS"
+	set_coal "$4" || die "cannot set coal_usecs $4"
+
+	# Rules that match every packet to the peer, to slow down its NAPI
+	[ "$3" -gt 0 ] || return 0
+	{
+		echo "*filter"
+		for ((i = 0; i < $3; i++)); do
+			echo "-A INPUT -d $IP_B"
+		done
+		echo COMMIT
+	} | nsx iptables-restore || die "iptables-restore failed"
 }
 
 teardown() {
 	pktgen_stop
+	sampler_stop
+	[ -n "$PING_PID" ] && kill "$PING_PID" 2>/dev/null
+	PING_PID=
 	for f in "$TMP"/iperf*.pid; do
 		[ -s "$f" ] && kill "$(cat "$f")" 2>/dev/null
 		rm -f "$f"
@@ -439,24 +600,30 @@ qdisc_drops() {
 	tc -s qdisc show dev "$A" | sed -n 's/.*(dropped \([0-9]*\),.*/\1/p' | head -1
 }
 
-# usage: run_one <run> <threaded|softirq>
-run_one() {
-	local rx0 rx1 t0 t1 pps dr0 drops rq0 requeues
+BENCH_FMT="%-20s %-9s %2s %-8s %6s %5s %4s %10s %8s %8s %6s %10s %9s %6s %6s %6s %6s\n"
 
-	setup "$QUEUES" "$2"
+# usage: run_one <run> <threaded|softirq> <nrules> <coal_usecs>
+run_one() {
+	local rx0 rx1 t0 t1 pps dr0 drops rq0 requeues coal
+
+	setup "$QUEUES" "$2" "$3" "$4"
+	coal=$(get_coal "$4")
 	dmesg_mark
 	pktgen_start
 	sleep 1
-	# Drops and requeues of the same --duration as pps, without the start
+	# Everything over the same --duration, without the start
+	sampler_start
 	rx0=$(nsx cat /sys/class/net/$B/statistics/rx_packets)
 	t0=$(date +%s%N)
 	dr0=$(qdisc_drops)
 	rq0=$(qdisc_requeues)
-	sleep "$DURATION"
+	ping_start "$DURATION"
+	ping_wait
 	rx1=$(nsx cat /sys/class/net/$B/statistics/rx_packets)
 	t1=$(date +%s%N)
 	drops=$(qdisc_drops)
 	requeues=$(qdisc_requeues)
+	sampler_stop
 	[ -n "$dr0" ] && [ -n "$drops" ] && drops=$((drops - dr0))
 	[ -n "$rq0" ] && [ -n "$requeues" ] && requeues=$((requeues - rq0))
 	end_checks
@@ -464,22 +631,47 @@ run_one() {
 	dmesg_check
 
 	pps=$(( (rx1 - rx0) * 1000000000 / (t1 - t0) ))
-	printf "%-20s %-9s %2s %-8s %4s %10s %10s %9s\n" \
-		"$LABEL" "$QDISC" "$QUEUES" "$2" "$1" "$pps" \
-		"${drops:--}" "${requeues:--}"
-	[ -n "$CSV" ] && echo "$LABEL,$QDISC,$QUEUES,$2,$1,$BOOT,$pps,$drops,$requeues" >> "$CSV"
+	ping_stats
+	bql_stats
+	# shellcheck disable=SC2059
+	printf "$BENCH_FMT" "$LABEL" "$QDISC" "$QUEUES" "$2" "$3" "$coal" "$1" \
+		"$pps" "${RTT_AVG:--}" "${RTT_P99:--}" "${LOSS:--}" "${drops:--}" \
+		"${requeues:--}" "${LIM50:--}" "${LIM95:--}" "${INF50:--}" "${INF95:--}"
+	[ -n "$CSV" ] && echo "$LABEL,$QDISC,$QUEUES,$2,$3,$coal,$1,$BOOT,$pps,$RTT_AVG,$RTT_P99,$LOSS,$drops,$requeues,$LIM50,$LIM95,$INF50,$INF95" >> "$CSV"
 	return 0
 }
 
-benchmark() {
-	local r n
+# coal_usecs exists only with BQL coalescing on veth. Run once with the
+# kernel default elsewhere.
+probe_coal() {
+	setup "$QUEUES" threaded 0 -
+	[ -e /sys/class/net/$A/queues/tx-0/byte_queue_limits/coal_usecs ] || {
+		[ "$COAL_USECS" != - ] && echo "no BQL coalescing on veth, ignoring --coal-usecs"
+		COAL_USECS=-
+	}
+	teardown
+}
 
-	csv_header "kernel,qdisc,queues,napi,run,boot,pps,qdisc_drops,requeues"
-	printf "%-20s %-9s %2s %-8s %4s %10s %10s %9s\n" \
-		kernel qdisc q napi run pps drops requeues
+# --coal-usecs in a new order, so that no value always runs first
+coal_order() {
+	shuf -e -- $COAL_USECS
+}
+
+benchmark() {
+	local r n nr cu
+
+	probe_coal
+	csv_header "kernel,qdisc,queues,napi,nrules,coal_usecs,run,boot,pps,rtt_avg_ms,rtt_p99_ms,loss_pct,qdisc_drops,requeues,limit_p50,limit_p95,inflight_p50,inflight_p95"
+	# shellcheck disable=SC2059
+	printf "$BENCH_FMT" kernel qdisc q napi nrules coal run pps "avg ms" \
+		"p99 ms" loss% drops requeues lim50 lim95 inf50 inf95
 	for ((r = 1; r <= RUNS; r++)); do
 		for n in $NAPI; do
-			run_one "$r" "$n"
+			for nr in $NRULES; do
+				for cu in $(coal_order); do
+					run_one "$r" "$n" "$nr" "$cu"
+				done
+			done
 		done
 	done
 }
@@ -533,7 +725,9 @@ iperf_sum() {
 	}' "$@"
 }
 
-# usage: iperf_one <run> <qdisc> <threaded|softirq>
+IPERF_FMT="%-20s %-9s %2s %2s %-8s %-5s %6s %5s %4s %10s %10s %6s %6s %9s %8s %8s %6s %6s %6s\n"
+
+# usage: iperf_one <run> <qdisc> <threaded|softirq> <nrules> <coal_usecs>
 #
 # One iperf3 server and client per stream. When pinned, each client and
 # server has its own CPU. With several queues XPS sends stream i through
@@ -541,9 +735,12 @@ iperf_sum() {
 # thread of that queue. The replies take the same queue back from the
 # server's CPU.
 iperf_one() {
-	local proto opts mbps tx lost retr rq0 requeues i pin res pids
+	local proto opts mbps tx lost retr rq0 requeues i pin res pids coal
 
-	setup "$QUEUES" "$3" "$2"
+	setup "$QUEUES" "$3" "$4" "$5" "$2"
+	coal=$(get_coal "$5")
+	# Without a qdisc veth does no BQL
+	[ "$2" = noqueue ] && coal=-
 	for ((i = 0; i < STREAMS; i++)); do
 		pin=
 		if [ "$PIN" -eq 1 ]; then
@@ -566,6 +763,8 @@ iperf_one() {
 		rq0=$(qdisc_requeues)
 		pids=()
 		rm -f "$TMP"/out*
+		sampler_start
+		ping_start "$DURATION"
 		for ((i = 0; i < STREAMS; i++)); do
 			pin=
 			[ "$PIN" -eq 1 ] && pin="-A $((CPU_TX + i))"
@@ -575,6 +774,10 @@ iperf_one() {
 			pids+=($!)
 		done
 		wait "${pids[@]}"
+		ping_wait
+		sampler_stop
+		ping_stats
+		bql_stats
 		requeues=$(qdisc_requeues)
 		[ -n "$rq0" ] && [ -n "$requeues" ] && requeues=$((requeues - rq0))
 		res=$(iperf_sum "$TMP"/out*)
@@ -587,10 +790,12 @@ iperf_one() {
 			mbps= tx=
 			FAIL=1
 		fi
-		printf "%-20s %-9s %2s %2s %-8s %-5s %4s %10s %10s %6s %6s %9s\n" \
-			"$LABEL" "$2" "$QUEUES" "$STREAMS" "$3" $proto "$1" "${mbps:--}" \
-			"${tx:--}" "${lost:--}" "${retr:--}" "${requeues:--}"
-		[ -n "$CSV" ] && echo "$LABEL,$2,$QUEUES,$STREAMS,$3,$proto,$1,$BOOT,$mbps,$tx,$lost,$retr,$requeues" >> "$CSV"
+		# shellcheck disable=SC2059
+		printf "$IPERF_FMT" "$LABEL" "$2" "$QUEUES" "$STREAMS" "$3" $proto \
+			"$4" "$coal" "$1" "${mbps:--}" "${tx:--}" "${lost:--}" \
+			"${retr:--}" "${requeues:--}" "${RTT_AVG:--}" "${RTT_P99:--}" \
+			"${LOSS:--}" "${LIM50:--}" "${INF50:--}"
+		[ -n "$CSV" ] && echo "$LABEL,$2,$QUEUES,$STREAMS,$3,$proto,$4,$coal,$1,$BOOT,$mbps,$tx,$lost,$retr,$requeues,$RTT_AVG,$RTT_P99,$LOSS,$LIM50,$LIM95,$INF50,$INF95" >> "$CSV"
 	done
 	end_checks
 	teardown
@@ -599,17 +804,28 @@ iperf_one() {
 }
 
 iperf() {
-	local r c
+	local r c nr cu
 
 	command -v iperf3 >/dev/null || die "iperf3 not found"
-	csv_header "kernel,qdisc,queues,streams,napi,proto,run,boot,mbps,tx_mbps,udp_lost_pct,tcp_retr,requeues"
-	printf "%-20s %-9s %2s %2s %-8s %-5s %4s %10s %10s %6s %6s %9s\n" kernel \
-		qdisc q s napi proto run Mbit/s "tx Mbit/s" lost% retr requeues
+	probe_coal
+	csv_header "kernel,qdisc,queues,streams,napi,proto,nrules,coal_usecs,run,boot,mbps,tx_mbps,udp_lost_pct,tcp_retr,requeues,rtt_avg_ms,rtt_p99_ms,loss_pct,limit_p50,limit_p95,inflight_p50,inflight_p95"
+	# shellcheck disable=SC2059
+	printf "$IPERF_FMT" kernel qdisc q s napi proto nrules coal run Mbit/s \
+		"tx Mbit/s" lost% retr requeues "avg ms" "p99 ms" loss% lim50 inf50
 	for ((r = 1; r <= RUNS; r++)); do
 		for c in "noqueue softirq" "$QDISC softirq" "$QDISC threaded"; do
 			[[ " $NAPI " == *" ${c#* } "* ]] || continue
-			# shellcheck disable=SC2086
-			iperf_one "$r" $c
+			for nr in $NRULES; do
+				if [ "${c% *}" = noqueue ]; then
+					# shellcheck disable=SC2086
+					iperf_one "$r" $c "$nr" -
+					continue
+				fi
+				for cu in $(coal_order); do
+					# shellcheck disable=SC2086
+					iperf_one "$r" $c "$nr" "$cu"
+				done
+			done
 		done
 	done
 }
@@ -637,7 +853,7 @@ stress() {
 	PIN=0
 	CPU_TX=0
 	QUEUES=$(( $(nproc) < 4 ? $(nproc) : 4 ))
-	setup 4 threaded
+	setup 4 threaded "${NRULES%% *}" -
 	dmesg_mark
 	pktgen_start
 	end=$((SECONDS + DURATION))
@@ -648,6 +864,9 @@ stress() {
 	       "channels 1" "channels 4"
 	       "peer_gro off" "peer_gro on" "peer_threaded 0" "peer_threaded 1"
 	       "peer_bounce")
+	# With BQL on veth, coalescing off, long and back to the default
+	[ "$(get_coal -)" != - ] &&
+		steps+=("set_coal 0" "set_coal 1000" "set_coal $(get_coal -)")
 	while [ "$SECONDS" -lt "$end" ] && [ "$FAIL" -eq 0 ]; do
 		for i in "${steps[@]}"; do
 			# shellcheck disable=SC2086
@@ -674,6 +893,8 @@ while [ $# -gt 0 ]; do
 	--duration)	DURATION=$2; shift ;;
 	--qdisc)	QDISC=$2; shift ;;
 	--napi)		NAPI=$2; shift ;;
+	--nrules)	NRULES=$2; shift ;;
+	--coal-usecs)	COAL_USECS=$2; shift ;;
 	--runs)		RUNS=$2; shift ;;
 	--queues)	QUEUES=$2; shift ;;
 	--streams)	STREAMS=$2; shift ;;
@@ -703,10 +924,24 @@ for p in $PROTO; do
 	*) die "--proto: unknown protocol $p" ;;
 	esac
 done
+NEED_IPT=
+for n in $NRULES; do
+	[[ "$n" =~ ^[0-9]+$ ]] || die "--nrules: not a number: $n"
+	[ "$n" -gt 0 ] && NEED_IPT=iptables-restore
+done
+[ -n "$NRULES" ] || die "--nrules: no value"
+for c in $COAL_USECS; do
+	case $c in
+	-|off) ;;
+	*) [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -le 65535 ] ||
+		die "--coal-usecs: not 0..65535, - or off: $c" ;;
+	esac
+done
+[ -n "$COAL_USECS" ] || die "--coal-usecs: no value"
 [ -z "$SOCKBUF" ] || [[ "$SOCKBUF" =~ ^[0-9]+$ ]] || die "--sockbuf: not a number of bytes"
 [ -z "$SOCKBUF" ] || [ "$MODE" = iperf ] || die "--sockbuf needs --iperf"
 [ "$(id -u)" -eq 0 ] || die "must run as root"
-for c in ip tc ethtool ping modprobe pgrep taskset; do
+for c in ip tc ethtool ping modprobe pgrep taskset shuf $NEED_IPT; do
 	command -v $c >/dev/null || die "$c not found"
 done
 STREAMS=${STREAMS:-$QUEUES}
@@ -730,6 +965,6 @@ if [ -n "$SOCKBUF" ]; then
 fi
 
 [ "$MODE" = stress ] && PIN=0
-echo "kernel $(uname -r), $(nproc) CPUs, $QDISC, ${DURATION}s per run, pinning $([ "$PIN" -eq 1 ] && echo on || echo off)${SOCKBUF:+, socket buffers $SOCKBUF}"
+echo "kernel $(uname -r), $(nproc) CPUs, $QDISC, ${DURATION}s per run, pinning $([ "$PIN" -eq 1 ] && echo on || echo off)${SOCKBUF:+, socket buffers $SOCKBUF}, nrules $NRULES, coal_usecs $COAL_USECS"
 $MODE
 exit $FAIL
