@@ -27,11 +27,21 @@
 # where a single UDP stream rarely fills the ring.
 #
 # --queues N gives the pair N queues, an mq root with --qdisc per queue and
-# one pktgen thread per queue. --streams S runs S iperf3 clients and
+# one pktgen thread per queue. XPS sends each pktgen thread through a txq
+# of its own and ping through txq 0. --streams S runs S iperf3 clients and
 # servers, by default one per queue.
 #
 # --stress changes qdisc, channels, the peer's NAPI and, with BQL on veth,
 # coal_usecs under traffic, then deletes the link with packets in flight.
+#
+# --trace keeps the ping log of every run in trace/ next to the --csv file.
+# It also samples the state of txq 0 at both ends about every ms with a
+# kprobe: txq and qdisc state, BQL counters, the peer's ring, NAPI and NAPI
+# thread. With NAPI polls, NAPI thread and ksoftirqd scheduling, txq wakes
+# and qdisc schedules, that goes into an ftrace buffer, which stops at the
+# first ping reply of --stall-ms or more. The events around that stall go
+# to trace/ too, see stall_report.sh. The offsets for the kprobe come from
+# the vmlinux of the kernel (--vmlinux), with gdb.
 #
 # All modes fail on a stall or a kernel BUG/WARNING.
 
@@ -61,6 +71,9 @@ LABEL=$(uname -r)
 CSV=
 MODE=benchmark
 PIN=1
+TRACE=0
+STALL_MS=20
+VMLINUX=./vmlinux
 
 NS=tw_ns
 A=veth_tw0
@@ -73,11 +86,16 @@ PG_PID=
 PING_PID=
 SAMPLER=
 FAIL=0
+TRACEFS=/sys/kernel/tracing
+TDIR=
+RUN_ID=
+TSAMPLERS=
+declare -A OFF
 
 # CPUs when pinned, for N queues and S iperf3 streams: ping and the NAPI
 # of veth_tw0 (replies) on 0, the producers on 1..S (pktgen: 1..N), the
 # iperf3 servers on S+1..2S and the NAPI threads of veth_tw1 on 2S+1..2S+N.
-# Softirq NAPI runs on the producer's CPU.
+# Softirq NAPI runs on the producer's CPU. --trace samples on 2S+N+1.
 CPU_PING=0
 CPU_TX=1
 
@@ -103,6 +121,12 @@ Usage: $0 [options]
   --sockbuf BYTES     raise net.core.wmem_max and rmem_max to BYTES and
                       use iperf3 -w BYTES (the kernel doubles it)
   --stress            stress check instead of benchmark
+  --trace             keep ping logs and an ftrace of the first stall of
+                      every run in trace/ next to --csv
+  --stall-ms N        RTT in ms that counts as a stall for --trace
+                      (default $STALL_MS)
+  --vmlinux FILE      vmlinux of the running kernel, for --trace
+                      (default $VMLINUX)
   --summary FILE      print the averages of a CSV file and exit
 EOF
 	exit 1
@@ -280,6 +304,17 @@ pct() {
 
 # Ping 100 times per second for $1 seconds into $TMP/ping
 ping_start() {
+	: > "$TMP/ping"
+	if [ "$TRACE" -eq 1 ]; then
+		trace_rearm
+		tsamplers_start
+		# so that the trace has samples before the first ping
+		sleep 0.1
+		taskset -c $CPU_PING ping -D -n -i 0.01 -w "$1" "$IP_B" 2>&1 |
+			ping_watch &
+		PING_PID=$!
+		return
+	fi
 	if [ "$PIN" -eq 1 ]; then
 		taskset -c $CPU_PING ping -n -i 0.01 -w "$1" "$IP_B"
 	else
@@ -300,6 +335,227 @@ ping_stats() {
 	RTT_AVG=$(awk '{ s += $1 } END { if (NR) printf "%.3f", s / NR }' "$TMP/rtt")
 	RTT_P99=$(pct "$TMP/rtt" 1 99)
 	LOSS=$(sed -n 's/.* \([0-9.]*\)% packet loss.*/\1/p' "$TMP/ping")
+}
+
+# usage: ms_us <ms>, e.g. 0.152, 12.3 or 152, in whole microseconds
+ms_us() {
+	local i=${1%%.*} f=
+
+	[[ $1 == *.* ]] && f=${1#*.}
+	f=${f}000
+	echo $((10#${i:-0} * 1000 + 10#${f:0:3}))
+}
+
+# --trace: offsets of the members that the kprobes read, as "name offset"
+# lines, from the DWARF of $VMLINUX. Members the kernel lacks, such as
+# dql.coal_pending without BQL coalescing, are left out.
+trace_offsets() {
+	local args=()
+
+	set -- \
+		q_dev "struct netdev_queue" dev \
+		q_state "struct netdev_queue" state \
+		q_qdisc "struct netdev_queue" qdisc \
+		q_nq "struct netdev_queue" dql.num_queued \
+		q_nc "struct netdev_queue" dql.num_completed \
+		q_lim "struct netdev_queue" dql.limit \
+		q_cp "struct netdev_queue" dql.coal_pending \
+		d_name "struct net_device" name \
+		d_priv "struct net_device" priv \
+		qd_dq "struct Qdisc" dev_queue \
+		qd_qlen "struct Qdisc" q.qlen \
+		qd_gso "struct Qdisc" gso_skb.qlen \
+		qd_state "struct Qdisc" state \
+		qd_run "struct Qdisc" running \
+		vp_peer "struct veth_priv" peer \
+		vp_rq "struct veth_priv" rq \
+		rq_nst "struct veth_rq" xdp_napi.state \
+		rq_nth "struct veth_rq" xdp_napi.thread \
+		rq_mask "struct veth_rq" rx_notify_masked \
+		rq_prod "struct veth_rq" xdp_ring.producer \
+		rq_ch "struct veth_rq" xdp_ring.consumer_head \
+		rq_size "struct veth_rq" xdp_ring.size \
+		rq_pkts "struct veth_rq" stats.vs.xdp_packets \
+		t_state "struct task_struct" __state \
+		t_oncpu "struct task_struct" on_cpu
+	while [ $# -ge 3 ]; do
+		args+=(-ex "printf \"$1 %lu\\n\", (unsigned long)&(($2 *)0)->$3")
+		shift 3
+	done
+	gdb -nx -batch "${args[@]}" "$VMLINUX" 2>/dev/null
+}
+
+# usage: trace_event <group/event> [filter]. An event whose filter the
+# kernel rejects stays off, as it could flood the buffer.
+trace_event() {
+	local d=$TRACEFS/events/$1
+
+	[ -d "$d" ] || die "--trace: no event $1"
+	if [ -n "${2:-}" ] && ! echo "$2" > "$d/filter"; then
+		echo "--trace: filter of $1 rejected, leaving it off: $2"
+		return 0
+	fi
+	echo 1 > "$d/enable" || die "--trace: cannot enable $1"
+}
+
+# Set up the kprobes and events of --trace, stopped. The offsets are
+# cached per kernel label in trace/, as gdb reads all of vmlinux.
+trace_setup() {
+	local f k o q='$arg3' dev qd peer rq th txq sched wake
+
+	TDIR=$(dirname "$CSV")/trace
+	mkdir -p "$TDIR" || die "cannot create $TDIR"
+	f=$TDIR/offsets.$LABEL
+	if [ ! -s "$f" ]; then
+		[ -r "$VMLINUX" ] || die "--trace: no $VMLINUX, see --vmlinux"
+		trace_offsets > "$f.tmp" && mv "$f.tmp" "$f"
+	fi
+	while read -r k o; do
+		OFF[$k]=$o
+	done < "$f"
+	for k in q_dev q_state q_qdisc q_nq q_nc q_lim d_name d_priv qd_dq \
+		 qd_qlen qd_gso qd_state qd_run vp_peer vp_rq rq_nst rq_nth \
+		 rq_mask rq_prod rq_ch rq_size rq_pkts t_state t_oncpu; do
+		[ -n "${OFF[$k]:-}" ] || die "--trace: no offset for $k in $f"
+	done
+
+	mountpoint -q "$TRACEFS" || mount -t tracefs nodev "$TRACEFS" ||
+		die "--trace: cannot mount tracefs"
+	echo 0 > "$TRACEFS/tracing_on"
+	echo nop > "$TRACEFS/current_tracer"
+	echo mono > "$TRACEFS/trace_clock" || die "--trace: no mono trace clock"
+	echo 8192 > "$TRACEFS/buffer_size_kb" || die "--trace: cannot size the buffer"
+	echo > "$TRACEFS/kprobe_events" || die "--trace: kprobe_events busy"
+
+	# tx_timeout_show(kobj, attr, queue, buf): the txq, its qdisc, and
+	# rq 0 of the peer with its ring, NAPI and NAPI thread
+	dev="+${OFF[q_dev]}($q)"
+	qd="+${OFF[q_qdisc]}($q)"
+	peer="+$((OFF[d_priv] + OFF[vp_peer]))($dev)"
+	rq="+$((OFF[d_priv] + OFF[vp_rq]))($peer)"
+	th="+${OFF[rq_nth]}($rq)"
+	txq="dev=+${OFF[d_name]}($dev):string st=+${OFF[q_state]}($q):x64"
+	txq+=" nq=+${OFF[q_nq]}($q):u32 nc=+${OFF[q_nc]}($q):u32 lim=+${OFF[q_lim]}($q):u32"
+	[ -n "${OFF[q_cp]:-}" ] && txq+=" cp=+${OFF[q_cp]}($q):u32"
+	txq+=" qlen=+${OFF[qd_qlen]}($qd):u32 gso=+${OFF[qd_gso]}($qd):u32"
+	txq+=" qst=+${OFF[qd_state]}($qd):x64 qrun=+${OFF[qd_run]}($qd):u8"
+	txq+=" prod=+${OFF[rq_prod]}($rq):s32 ch=+${OFF[rq_ch]}($rq):s32"
+	txq+=" size=+${OFF[rq_size]}($rq):s32 masked=+${OFF[rq_mask]}($rq):u8"
+	txq+=" nst=+${OFF[rq_nst]}($rq):x64 pkts=+${OFF[rq_pkts]}($rq):u64"
+	txq+=" tst=+${OFF[t_state]}($th):x32 oncpu=+${OFF[t_oncpu]}($th):s32"
+	# __netif_schedule(qdisc) and netif_tx_wake_queue(txq)
+	sched="dev=+${OFF[d_name]}(+${OFF[q_dev]}(+${OFF[qd_dq]}(\$arg1))):string"
+	sched+=" qlen=+${OFF[qd_qlen]}(\$arg1):u32 qst=+${OFF[qd_state]}(\$arg1):x64"
+	wake="dev=+${OFF[d_name]}(+${OFF[q_dev]}(\$arg1)):string st=+${OFF[q_state]}(\$arg1):x64"
+	echo "p:veth/txq tx_timeout_show $txq" >> "$TRACEFS/kprobe_events" ||
+		die "--trace: kprobe on tx_timeout_show failed: $txq"
+	echo "p:veth/sched __netif_schedule $sched" >> "$TRACEFS/kprobe_events" ||
+		die "--trace: kprobe on __netif_schedule failed"
+	echo "p:veth/wake netif_tx_wake_queue $wake" >> "$TRACEFS/kprobe_events" ||
+		die "--trace: kprobe on netif_tx_wake_queue failed"
+
+	trace_event veth/txq
+	trace_event veth/sched 'dev ~ "veth_tw*"'
+	trace_event veth/wake 'dev ~ "veth_tw*"'
+	trace_event napi/napi_poll 'dev_name ~ "veth_tw*"'
+	trace_event sched/sched_wakeup 'comm ~ "napi/veth*" || comm ~ "ksoftirqd*"'
+	trace_event sched/sched_switch 'prev_comm ~ "napi/veth*" || next_comm ~ "napi/veth*" || prev_comm ~ "ksoftirqd*" || next_comm ~ "ksoftirqd*"'
+	trace_event irq/softirq_entry 'vec == 2'
+	echo "run_id,label,boot,max_rtt_ms,stalls,trace" > "$TDIR/runs.$LABEL.$BOOT.csv"
+}
+
+trace_rearm() {
+	echo > "$TRACEFS/trace"
+	echo 1 > "$TRACEFS/tracing_on"
+}
+
+# Read tx_timeout of txq 0 at both ends about once per ms, which fires the
+# veth/txq kprobe. A read with a timeout on a FIFO without writers sleeps
+# without a fork.
+tsamplers_start() {
+	local f=queues/tx-0/tx_timeout
+	local s='exec 9<>"$1"; while :; do read -r _ < "$2"; read -r -t 0.001 -u 9 _; done'
+
+	[ -p "$TMP/tick" ] || mkfifo "$TMP/tick"
+	taskset -c $CPU_TRACE bash -c "$s" - "$TMP/tick" "/sys/class/net/$A/$f" &
+	TSAMPLERS=$!
+	nsx taskset -c $CPU_TRACE bash -c "$s" - "$TMP/tick" "/sys/class/net/$B/$f" &
+	TSAMPLERS="$TSAMPLERS $!"
+}
+
+tsamplers_stop() {
+	[ -n "$TSAMPLERS" ] || return 0
+	# shellcheck disable=SC2086
+	kill $TSAMPLERS 2>/dev/null
+	# shellcheck disable=SC2086
+	wait $TSAMPLERS 2>/dev/null
+	TSAMPLERS=
+}
+
+# Copy ping's output to $TMP/ping and mark every reply in the trace. Stop
+# the trace at the first reply of --stall-ms or more, so that the buffer
+# keeps that stall. Bash, as mawk reads a pipe in blocks.
+ping_watch() {
+	local line rtt seq stall frozen=0
+
+	taskset -pc $CPU_TRACE $BASHPID >/dev/null
+	stall=$(ms_us "$STALL_MS")
+	exec 7> "$TRACEFS/trace_marker" 8>> "$TMP/ping"
+	while IFS= read -r line; do
+		echo "$line" >&8
+		[ "$frozen" -eq 0 ] || continue
+		[[ $line =~ icmp_seq=([0-9]+).*time=([0-9.]+) ]] || continue
+		seq=${BASH_REMATCH[1]}
+		rtt=${BASH_REMATCH[2]}
+		if [ "$(ms_us "$rtt")" -ge "$stall" ]; then
+			echo "stall seq=$seq rtt=$rtt" >&7
+			echo 0 > "$TRACEFS/tracing_on"
+			frozen=1
+		else
+			echo "ping seq=$seq rtt=$rtt" >&7
+		fi
+	done
+}
+
+# After the ping of a run with --trace: keep its ping log, and if the trace
+# stopped at a stall, the events from 50 ms before the stalled ping went
+# out until 5 ms after its reply.
+trace_collect() {
+	local on max stalls ts rtt file=-
+
+	[ "$TRACE" -eq 1 ] || return 0
+	tsamplers_stop
+	cp "$TMP/ping" "$TDIR/$RUN_ID.ping"
+	read -r max stalls <<< "$(sed -n 's/.*time=\([0-9.]*\).*/\1/p' "$TMP/ping" |
+		awk -v t="$STALL_MS" '{ if ($1 + 0 > m) m = $1 + 0; if ($1 + 0 >= t) n++ }
+			END { printf "%s %d\n", m + 0, n }')"
+	read -r on < "$TRACEFS/tracing_on"
+	if [ "$on" = 0 ]; then
+		# ping_watch writes the marker on its own CPU
+		read -r ts rtt <<< "$(awk '/tracing_mark_write: stall / {
+				for (i = 1; i <= NF; i++) {
+					if ($i ~ /^[0-9]+\.[0-9]+:$/) t = $i + 0
+					if ($i ~ /^rtt=/) r = substr($i, 5)
+				}
+				print t, r; exit
+			}' "$TRACEFS/per_cpu/cpu$CPU_TRACE/trace")"
+		if [ -n "$ts" ]; then
+			file=$RUN_ID.trace
+			awk -v from="$ts" -v r="$rtt" -v to="$ts" '
+				BEGIN { from -= r / 1000 + 0.05; to += 0.005 }
+				/^#/ { next }
+				{
+					for (i = 1; i <= NF; i++)
+						if ($i ~ /^[0-9]+\.[0-9]+:$/) { t = $i + 0; break }
+					if (t > to) exit
+					if (t >= from) print
+				}' "$TRACEFS/trace" > "$TDIR/$file"
+			echo "  trace: stall of $rtt ms, $(wc -l < "$TDIR/$file") events in $file"
+		else
+			echo "  trace: stopped without a stall marker"
+		fi
+	fi
+	echo "$RUN_ID,$LABEL,$BOOT,$max,$stalls,$file" >> "$TDIR/runs.$LABEL.$BOOT.csv"
 }
 
 pg() {
@@ -336,6 +592,47 @@ pktgen_start() {
 			sleep 0.01
 		done
 	done
+}
+
+# With several queues, give each pktgen thread a txq of its own with XPS,
+# and ping txq 0. pktgen's queue_xmit goes through dev_queue_xmit(), which
+# without XPS hashes each flow to a txq, with a seed that changes every
+# boot. In some boots all threads then shared one queue.
+pktgen_xps() {
+	local i m
+
+	[ "$QUEUES" -gt 1 ] || return 0
+	for ((i = 0; i < QUEUES; i++)); do
+		m=$((1 << (CPU_TX + i)))
+		[ "$i" -eq 0 ] && m=$((m | 1 << CPU_PING))
+		printf '%x\n' "$m" > "/sys/class/net/$A/queues/tx-$i/xps_cpus" ||
+			die "cannot set XPS of $A tx-$i"
+	done
+}
+
+# Packets the peer's NAPI took from each of its rx queues so far
+rxq_packets() {
+	nsx ethtool -S "$B" 2>/dev/null |
+		awk '/rx_queue_[0-9]+_xdp_packets:/ { printf "%s%s", s, $2; s = " " }'
+}
+
+# usage: rxq_check <packets before> <packets after>, per rx queue. Notes a
+# queue with less than half the packets of the busiest one.
+rxq_check() {
+	local a b d i max=0 min= all=
+
+	read -r -a a <<< "$1"
+	read -r -a b <<< "$2"
+	for i in "${!b[@]}"; do
+		d=$(( b[i] - ${a[i]:-0} ))
+		all="$all $d"
+		[ "$d" -gt "$max" ] && max=$d
+		[ -z "$min" ] || [ "$d" -lt "$min" ] && min=$d
+	done
+	echo "  packets per rx queue:$all"
+	[ -n "$min" ] && [ $((2 * min)) -lt "$max" ] &&
+		echo "  note: the rx queues are unbalanced"
+	return 0
 }
 
 pktgen_stop() {
@@ -477,6 +774,7 @@ setup() {
 teardown() {
 	pktgen_stop
 	sampler_stop
+	tsamplers_stop
 	[ -n "$PING_PID" ] && kill "$PING_PID" 2>/dev/null
 	PING_PID=
 	for f in "$TMP"/iperf*.pid; do
@@ -604,16 +902,19 @@ BENCH_FMT="%-20s %-9s %2s %-8s %6s %5s %4s %10s %8s %8s %6s %10s %9s %6s %6s %6s
 
 # usage: run_one <run> <threaded|softirq> <nrules> <coal_usecs>
 run_one() {
-	local rx0 rx1 t0 t1 pps dr0 drops rq0 requeues coal
+	local rx0 rx1 t0 t1 pps dr0 drops rq0 requeues coal qp0 qp1
 
 	setup "$QUEUES" "$2" "$3" "$4"
+	pktgen_xps
 	coal=$(get_coal "$4")
+	RUN_ID=${LABEL}_${BOOT}_${QDISC}_q${QUEUES}_$2_nr$3_c$4_r$1
 	dmesg_mark
 	pktgen_start
 	sleep 1
 	# Everything over the same --duration, without the start
 	sampler_start
 	rx0=$(nsx cat /sys/class/net/$B/statistics/rx_packets)
+	[ "$QUEUES" -gt 1 ] && qp0=$(rxq_packets)
 	t0=$(date +%s%N)
 	dr0=$(qdisc_drops)
 	rq0=$(qdisc_requeues)
@@ -624,6 +925,8 @@ run_one() {
 	drops=$(qdisc_drops)
 	requeues=$(qdisc_requeues)
 	sampler_stop
+	trace_collect
+	[ "$QUEUES" -gt 1 ] && qp1=$(rxq_packets) && rxq_check "$qp0" "$qp1"
 	[ -n "$dr0" ] && [ -n "$drops" ] && drops=$((drops - dr0))
 	[ -n "$rq0" ] && [ -n "$requeues" ] && requeues=$((requeues - rq0))
 	end_checks
@@ -763,6 +1066,7 @@ iperf_one() {
 		rq0=$(qdisc_requeues)
 		pids=()
 		rm -f "$TMP"/out*
+		RUN_ID=${LABEL}_${BOOT}_$2_q${QUEUES}_s${STREAMS}_$3_${proto}_nr$4_c$5_r$1
 		sampler_start
 		ping_start "$DURATION"
 		for ((i = 0; i < STREAMS; i++)); do
@@ -776,6 +1080,7 @@ iperf_one() {
 		wait "${pids[@]}"
 		ping_wait
 		sampler_stop
+		trace_collect
 		ping_stats
 		bql_stats
 		requeues=$(qdisc_requeues)
@@ -906,6 +1211,9 @@ while [ $# -gt 0 ]; do
 	--proto)	PROTO=$2; shift ;;
 	--sockbuf)	SOCKBUF=$2; shift ;;
 	--stress)	MODE=stress ;;
+	--trace)	TRACE=1 ;;
+	--stall-ms)	STALL_MS=$2; shift ;;
+	--vmlinux)	VMLINUX=$2; shift ;;
 	--summary)	summary "$2"; exit ;;
 	*)		usage ;;
 	esac
@@ -940,17 +1248,26 @@ done
 [ -n "$COAL_USECS" ] || die "--coal-usecs: no value"
 [ -z "$SOCKBUF" ] || [[ "$SOCKBUF" =~ ^[0-9]+$ ]] || die "--sockbuf: not a number of bytes"
 [ -z "$SOCKBUF" ] || [ "$MODE" = iperf ] || die "--sockbuf needs --iperf"
+[[ "$STALL_MS" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--stall-ms: not a number: $STALL_MS"
+NEED_TRACE=
+if [ "$TRACE" -eq 1 ]; then
+	[ "$MODE" != stress ] || die "--trace does not work with --stress"
+	[ "$PIN" -eq 1 ] || die "--trace needs pinning"
+	[ -n "$CSV" ] || die "--trace needs --csv"
+	NEED_TRACE="gdb mountpoint mkfifo"
+fi
 [ "$(id -u)" -eq 0 ] || die "must run as root"
-for c in ip tc ethtool ping modprobe pgrep taskset shuf $NEED_IPT; do
+for c in ip tc ethtool ping modprobe pgrep taskset shuf $NEED_IPT $NEED_TRACE; do
 	command -v $c >/dev/null || die "$c not found"
 done
 STREAMS=${STREAMS:-$QUEUES}
 [ "$MODE" = iperf ] && NPROD=$STREAMS || NPROD=$QUEUES
 CPU_SRV=$((CPU_TX + NPROD))
 CPU_NAPI=$((CPU_SRV + NPROD))
+CPU_TRACE=$((CPU_NAPI + QUEUES))
 if [ "$PIN" -eq 1 ] && [ "$MODE" != stress ]; then
-	[ "$(nproc)" -ge $((CPU_NAPI + QUEUES)) ] ||
-		die "pinning $QUEUES queue(s) needs $((CPU_NAPI + QUEUES)) CPUs, use --no-pin"
+	[ "$(nproc)" -ge $((CPU_TRACE + TRACE)) ] ||
+		die "pinning $QUEUES queue(s)$([ "$TRACE" -eq 1 ] && echo " with --trace") needs $((CPU_TRACE + TRACE)) CPUs, use --no-pin"
 fi
 [ "$PIN" -eq 1 ] || [ "$(nproc)" -ge $((CPU_TX + QUEUES)) ] ||
 	die "$QUEUES pktgen threads need $((CPU_TX + QUEUES)) CPUs"
@@ -965,6 +1282,7 @@ if [ -n "$SOCKBUF" ]; then
 fi
 
 [ "$MODE" = stress ] && PIN=0
-echo "kernel $(uname -r), $(nproc) CPUs, $QDISC, ${DURATION}s per run, pinning $([ "$PIN" -eq 1 ] && echo on || echo off)${SOCKBUF:+, socket buffers $SOCKBUF}, nrules $NRULES, coal_usecs $COAL_USECS"
+echo "kernel $(uname -r), $(nproc) CPUs, $QDISC, ${DURATION}s per run, pinning $([ "$PIN" -eq 1 ] && echo on || echo off)${SOCKBUF:+, socket buffers $SOCKBUF}, nrules $NRULES, coal_usecs $COAL_USECS$([ "$TRACE" -eq 1 ] && echo ", trace stalls from $STALL_MS ms")"
+[ "$TRACE" -eq 1 ] && trace_setup
 $MODE
 exit $FAIL

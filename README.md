@@ -85,7 +85,11 @@ the sender's CPU, so the ring rarely fills there. Those cases check for
 regressions.
 
 `--queues N` gives the pair N queues with an mq root and `--qdisc` per
-queue, and uses N pktgen threads. `--streams S` runs S iperf3 clients
+queue, and uses N pktgen threads. XPS sends pktgen thread i through
+queue i and ping through queue 0, and every run logs the packets per rx
+queue of the peer. Without XPS, `dev_queue_xmit()` hashes each flow to
+a queue with a seed that changes every boot, so in some boots all
+threads shared one queue. `--streams S` runs S iperf3 clients
 and servers, one per CPU, by default one per queue. With several queues
 XPS sends stream i through queue i modulo N. With one queue all streams
 share its qdisc, ring and NAPI, so the ring fills with softirq NAPI too:
@@ -94,10 +98,34 @@ share its qdisc, ring and NAPI, so the ring fills with softirq NAPI too:
 ./vng.sh --cpus 6 --host-cpus 8-15 ~/base ~/wake -- --iperf --streams 2
 ```
 
+`--trace` looks for latency stalls. It keeps the `ping -D` log of every
+run in `trace/` next to the `--csv` file, with a list of the runs and
+their longest RTT. A kprobe on the sysfs `tx_timeout` of txq 0, read
+about every ms at both ends, records the txq and qdisc state, the BQL
+counters and the peer's ring, NAPI and NAPI thread. With NAPI polls, NAPI
+thread and ksoftirqd scheduling, txq wakes and qdisc schedules, these go
+into an ftrace buffer. At the first ping reply of `--stall-ms` (default
+20) or more, the buffer stops, and the events from 50 ms before that ping
+went out until its reply go to `trace/` as well. `stall_report.sh DIR`
+counts the stalled runs per kernel and case and shows the state during
+each stall:
+
+```bash
+./vng.sh --cpus 7 --host-cpus 8-15 ~/base ~/bql -- --iperf --streams 2 --napi threaded --trace
+./stall_report.sh results/<timestamp>
+```
+
+The kprobe offsets come from the DWARF of the kernel's vmlinux, read with
+gdb (`--vmlinux`, by default `./vmlinux`, which is the tree under vng.sh).
+The samplers need a CPU of their own, so `--trace` needs one more CPU than
+the pinning alone.
+
 It needs only bash, iproute2, ethtool, ping, procps, util-linux,
 coreutils and a kernel with `CONFIG_VETH`, `CONFIG_NET_PKTGEN` and the
 qdisc under test. `--iperf` also needs iperf3, and `--nrules` iptables
 and a kernel with `CONFIG_IP_NF_IPTABLES` and `CONFIG_IP_NF_FILTER`.
+`--trace` needs gdb and a kernel with `CONFIG_DEBUG_INFO`,
+`CONFIG_KPROBE_EVENTS` and `CONFIG_FTRACE`.
 
 ## In a VM
 
