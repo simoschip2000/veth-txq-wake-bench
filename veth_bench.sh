@@ -41,7 +41,17 @@
 # and qdisc schedules, that goes into an ftrace buffer, which stops at the
 # first ping reply of --stall-ms or more. The events around that stall go
 # to trace/ too, see stall_report.sh. The offsets for the kprobe come from
-# the vmlinux of the kernel (--vmlinux), with gdb.
+# the vmlinux of the kernel (--vmlinux), with gdb. The kernel log of every
+# run moves to trace/ as well.
+#
+# --backtrace MS adds a watcher to --trace, on the trace CPU, which reads
+# the packets the NAPI of veth_tw1 took from its ring every ms. When they
+# stand still for MS ms in the middle of a run, it marks that in the trace
+# and the kernel log and sends an NMI to every CPU for a backtrace (sysrq
+# l), again after 2 and 4 times MS, up to 6 times per run. The console
+# gets no messages below KERN_EMERG meanwhile, as printing the backtraces
+# on a serial console takes long and would lengthen the stall. --backtrace
+# 0 sends one NMI per run, 1.5 s in, to test it. See backtrace_report.sh.
 #
 # All modes fail on a stall or a kernel BUG/WARNING.
 
@@ -73,6 +83,8 @@ MODE=benchmark
 PIN=1
 TRACE=0
 STALL_MS=20
+BACKTRACE=
+CONSOLE_LEVEL=
 VMLINUX=./vmlinux
 
 NS=tw_ns
@@ -125,6 +137,8 @@ Usage: $0 [options]
                       every run in trace/ next to --csv
   --stall-ms N        RTT in ms that counts as a stall for --trace
                       (default $STALL_MS)
+  --backtrace MS      with --trace, NMI backtraces of all CPUs when the
+                      NAPI of veth_tw1 takes nothing for MS ms
   --vmlinux FILE      vmlinux of the running kernel, for --trace
                       (default $VMLINUX)
   --summary FILE      print the averages of a CSV file and exit
@@ -307,7 +321,7 @@ ping_start() {
 	: > "$TMP/ping"
 	if [ "$TRACE" -eq 1 ]; then
 		trace_rearm
-		tsamplers_start
+		tsamplers_start "$1"
 		# so that the trace has samples before the first ping
 		sleep 0.1
 		taskset -c $CPU_PING ping -D -n -i 0.01 -w "$1" "$IP_B" 2>&1 |
@@ -462,6 +476,9 @@ trace_setup() {
 	trace_event sched/sched_switch 'prev_comm ~ "napi/veth*" || next_comm ~ "napi/veth*" || prev_comm ~ "ksoftirqd*" || next_comm ~ "ksoftirqd*"'
 	trace_event irq/softirq_entry 'vec == 2'
 	echo "run_id,label,boot,max_rtt_ms,stalls,trace" > "$TDIR/runs.$LABEL.$BOOT.csv"
+	# The kernel log of every run goes to trace/, and the boot log here,
+	# without the check of dmesg_check
+	dmesg -c > "$TDIR/boot.$LABEL.$BOOT.dmesg"
 }
 
 trace_rearm() {
@@ -469,9 +486,42 @@ trace_rearm() {
 	echo 1 > "$TRACEFS/tracing_on"
 }
 
+# The watcher of --backtrace, for bash -c with the tick FIFO, the packets
+# file, --backtrace, the run time in s and trace_marker. With NAPI the tx
+# packets of veth_tw0 are what the NAPI of veth_tw1 took from its ring,
+# counted at the end of every poll. It only fires from 1.5 s into the run
+# until 1 s before its end, when iperf3 or pktgen surely send, as ping
+# alone leaves 10 ms between packets.
+BT_WATCH='exec 9<>"$1" 7> "$5" 6> /dev/kmsg
+t0=${EPOCHREALTIME//[!0-9]/}
+arm=$((t0 + 1500000)) end=$((t0 + ($4 - 1) * 1000000))
+n=0 d=0 since=$t0
+read -r last < "$2" || exit 0
+while :; do
+	read -r -t 0.001 -u 9 _
+	read -r v < "$2" || exit 0
+	now=${EPOCHREALTIME//[!0-9]/}
+	if [ "$v" != "$last" ]; then
+		last=$v since=$now d=0
+		[ "$3" -eq 0 ] || continue
+	fi
+	[ "$now" -ge "$arm" ] && [ "$now" -lt "$end" ] && [ "$n" -lt 6 ] && [ "$d" -lt 3 ] || continue
+	idle=$(((now - since) / 1000))
+	if [ "$3" -eq 0 ]; then
+		[ "$n" -eq 0 ] || exit 0
+	else
+		[ "$idle" -ge $(($3 << d)) ] || continue
+	fi
+	n=$((n + 1)) d=$((d + 1))
+	echo "backtrace $n: no rx for $idle ms" >&7
+	echo "<6>veth_bench: backtrace $n: no rx on veth_tw1 for $idle ms" >&6
+	echo l > /proc/sysrq-trigger
+done 2> /dev/null'
+
 # Read tx_timeout of txq 0 at both ends about once per ms, which fires the
 # veth/txq kprobe. A read with a timeout on a FIFO without writers sleeps
-# without a fork.
+# without a fork. With --backtrace also start its watcher, for a run of $1
+# s.
 tsamplers_start() {
 	local f=queues/tx-0/tx_timeout
 	local s='exec 9<>"$1"; while read -r _ < "$2"; do read -r -t 0.001 -u 9 _; done 2> /dev/null'
@@ -482,6 +532,11 @@ tsamplers_start() {
 	# Not nsx: as a function it forks, and kill $! would leave the sampler
 	# running after the run.
 	ip netns exec "$NS" taskset -c $CPU_TRACE bash -c "$s" - "$TMP/tick" "/sys/class/net/$B/$f" &
+	TSAMPLERS="$TSAMPLERS $!"
+	[ -n "$BACKTRACE" ] || return 0
+	taskset -c $CPU_TRACE bash -c "$BT_WATCH" - "$TMP/tick" \
+		"/sys/class/net/$A/statistics/tx_packets" "$BACKTRACE" "$1" \
+		"$TRACEFS/trace_marker" &
 	TSAMPLERS="$TSAMPLERS $!"
 }
 
@@ -528,6 +583,7 @@ trace_collect() {
 	[ "$TRACE" -eq 1 ] || return 0
 	tsamplers_stop
 	cp "$TMP/ping" "$TDIR/$RUN_ID.ping"
+	dmesg_save "$TDIR/$RUN_ID.dmesg"
 	read -r max stalls <<< "$(sed -n 's/.*time=\([0-9.]*\).*/\1/p' "$TMP/ping" |
 		awk -v t="$STALL_MS" '{ if ($1 + 0 > m) m = $1 + 0; if ($1 + 0 >= t) n++ }
 			END { printf "%s %d\n", m + 0, n }')"
@@ -794,20 +850,42 @@ restore_sockbuf() {
 	return 0
 }
 
+# Undo the console log level of --backtrace
+restore_console() {
+	[ -n "$CONSOLE_LEVEL" ] && dmesg -n "$CONSOLE_LEVEL"
+	return 0
+}
+
 dmesg_mark() {
 	DMESG_LINES=$(dmesg | wc -l)
 }
 
+DMESG_BAD='BUG|WARNING|Oops|Out of memory|NETDEV WATCHDOG|asks to queue packet'
+
 dmesg_check() {
 	local bad
 
-	bad=$(dmesg | tail -n +$((DMESG_LINES + 1)) |
-	      grep -E 'BUG|WARNING|Oops|Out of memory|NETDEV WATCHDOG|asks to queue packet')
+	bad=$(dmesg | tail -n +$((DMESG_LINES + 1)) | grep -E "$DMESG_BAD")
 	[ -z "$bad" ] && return 0
 	echo "FAIL: kernel reported:" >&2
 	echo "$bad" | head -20 >&2
 	FAIL=1
 	return 1
+}
+
+# Move the kernel log so far to $1, with the check of dmesg_check, which
+# then only checks what comes after. Keeps the backtraces of --backtrace
+# from wrapping the log.
+dmesg_save() {
+	local bad
+
+	dmesg -c > "$1" || return 0
+	DMESG_LINES=0
+	bad=$(grep -E "$DMESG_BAD" "$1")
+	[ -z "$bad" ] && return 0
+	echo "FAIL: kernel reported:" >&2
+	echo "$bad" | head -20 >&2
+	FAIL=1
 }
 
 tx_packets() {
@@ -1105,6 +1183,9 @@ iperf_one() {
 		[ -n "$CSV" ] && echo "$LABEL,$2,$QUEUES,$STREAMS,$3,$proto,$4,$coal,$1,$BOOT,$mbps,$tx,$lost,$retr,$requeues,$RTT_AVG,$RTT_P99,$LOSS,$LIM50,$LIM95,$INF50,$INF95" >> "$CSV"
 	done
 	end_checks
+	# the kernel log of the pktgen flood of end_checks
+	[ "$TRACE" -eq 1 ] &&
+		dmesg_save "$TDIR/${LABEL}_${BOOT}_$2_q${QUEUES}_s${STREAMS}_$3_end_nr$4_c$5_r$1.dmesg"
 	teardown
 	dmesg_check
 	return 0
@@ -1215,6 +1296,7 @@ while [ $# -gt 0 ]; do
 	--stress)	MODE=stress ;;
 	--trace)	TRACE=1 ;;
 	--stall-ms)	STALL_MS=$2; shift ;;
+	--backtrace)	BACKTRACE=$2; shift ;;
 	--vmlinux)	VMLINUX=$2; shift ;;
 	--summary)	summary "$2"; exit ;;
 	*)		usage ;;
@@ -1258,6 +1340,12 @@ if [ "$TRACE" -eq 1 ]; then
 	[ -n "$CSV" ] || die "--trace needs --csv"
 	NEED_TRACE="gdb mountpoint mkfifo"
 fi
+if [ -n "$BACKTRACE" ]; then
+	[[ "$BACKTRACE" =~ ^[0-9]+$ ]] || die "--backtrace: not a number of ms: $BACKTRACE"
+	[ "$TRACE" -eq 1 ] || die "--backtrace needs --trace"
+	[ -w /proc/sysrq-trigger ] || die "--backtrace needs CONFIG_MAGIC_SYSRQ"
+	[ "$DURATION" -ge 3 ] || die "--backtrace needs a --duration of 3 s or more"
+fi
 [ "$(id -u)" -eq 0 ] || die "must run as root"
 for c in ip tc ethtool ping modprobe pgrep taskset shuf $NEED_IPT $NEED_TRACE; do
 	command -v $c >/dev/null || die "$c not found"
@@ -1274,7 +1362,7 @@ fi
 [ "$PIN" -eq 1 ] || [ "$(nproc)" -ge $((CPU_TX + QUEUES)) ] ||
 	die "$QUEUES pktgen threads need $((CPU_TX + QUEUES)) CPUs"
 TMP=$(mktemp -d) || die "mktemp failed"
-trap 'teardown; restore_sockbuf; rm -rf "$TMP"' EXIT
+trap 'teardown; restore_sockbuf; restore_console; rm -rf "$TMP"' EXIT
 teardown
 if [ -n "$SOCKBUF" ]; then
 	OLD_WMEM_MAX=$(sysctl -n net.core.wmem_max)
@@ -1284,7 +1372,11 @@ if [ -n "$SOCKBUF" ]; then
 fi
 
 [ "$MODE" = stress ] && PIN=0
-echo "kernel $(uname -r), $(nproc) CPUs, $QDISC, ${DURATION}s per run, pinning $([ "$PIN" -eq 1 ] && echo on || echo off)${SOCKBUF:+, socket buffers $SOCKBUF}, nrules $NRULES, coal_usecs $COAL_USECS$([ "$TRACE" -eq 1 ] && echo ", trace stalls from $STALL_MS ms")"
+echo "kernel $(uname -r), $(nproc) CPUs, $QDISC, ${DURATION}s per run, pinning $([ "$PIN" -eq 1 ] && echo on || echo off)${SOCKBUF:+, socket buffers $SOCKBUF}, nrules $NRULES, coal_usecs $COAL_USECS$([ "$TRACE" -eq 1 ] && echo ", trace stalls from $STALL_MS ms")$([ -n "$BACKTRACE" ] && echo ", backtraces after $BACKTRACE ms without rx")"
 [ "$TRACE" -eq 1 ] && trace_setup
+if [ -n "$BACKTRACE" ]; then
+	read -r CONSOLE_LEVEL _ < /proc/sys/kernel/printk
+	dmesg -n 1 || die "--backtrace: cannot lower the console log level"
+fi
 $MODE
 exit $FAIL
