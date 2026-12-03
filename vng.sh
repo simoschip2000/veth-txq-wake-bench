@@ -7,7 +7,7 @@
 # worse from the console, go to results/<timestamp>/, followed by the
 # averages of all boots.
 #
-# Usage: vng.sh [--boots N] [--cpus N] [--memory SIZE] [--host-cpus LIST] [--variant NAME=QEMU_OPTS]... TREE [TREE...] [-- veth_bench.sh options]
+# Usage: vng.sh [--boots N] [--cpus N] [--memory SIZE] [--host-cpus LIST] TREE [TREE...] [-- veth_bench.sh options]
 #
 # --host-cpus pins the VM to host CPUs, e.g. 8-15, so that other load on
 # the host disturbs it less. The first --cpus of them run one vCPU each,
@@ -19,15 +19,10 @@
 # --memory sets the memory of the VM, 2G by default. A KASAN kernel can
 # need more under the pktgen flood of --stress.
 #
-# --variant NAME=QEMU_OPTS boots every tree once more per round, with these
-# qemu options and labelled TREE-NAME, e.g. --variant pre=-mem-prealloc.
-# Give it more than once for more variants.
-#
 # Examples:
 #   ./vng.sh ~/net-next -- --stress
 #   ./vng.sh --boots 10 --host-cpus 8-15 ~/base ~/patched -- --runs 2
 #   ./vng.sh --boots 10 --host-cpus 8-15 ~/base ~/patched -- --iperf
-#   ./vng.sh --boots 5 --variant pre=-mem-prealloc ~/base -- --iperf
 
 set -u
 
@@ -36,9 +31,6 @@ CPUS=4
 MEMORY=2G
 HOST_CPUS=
 TREES=()
-# The variants, the first is the plain one
-VNAMES=("")
-VOPTS=("")
 CMDLINE=$(printf '%q ' "$0" "$@")
 
 usage() {
@@ -52,8 +44,6 @@ while [ $# -gt 0 ]; do
 	--cpus)		CPUS=$2; shift 2 ;;
 	--memory)	MEMORY=$2; shift 2 ;;
 	--host-cpus)	HOST_CPUS=$2; shift 2 ;;
-	--variant)	[[ $2 =~ ^[A-Za-z0-9_]+=. ]] || usage
-			VNAMES+=("${2%%=*}"); VOPTS+=("${2#*=}"); shift 2 ;;
 	--)		shift; break ;;
 	-*)		usage ;;
 	*)		TREES+=("$(cd "$1" && pwd)") || exit 1; shift ;;
@@ -137,9 +127,6 @@ for i in "${!TREES[@]}"; do
 		"$(git -C "$t" describe --always --dirty 2>/dev/null || echo -)" \
 		"$(sha256sum < "$t/.config" | cut -c1-12)"
 done | tee "$OUT/kernels"
-for v in "${!VNAMES[@]}"; do
-	[ -n "${VNAMES[$v]}" ] && echo "variant ${VNAMES[$v]}: qemu ${VOPTS[$v]}"
-done | tee -a "$OUT/kernels"
 
 # Console lines only, vng prints its own warnings without a timestamp
 KERNEL_BAD='^\[ *[0-9]+\.[0-9]+\] .*(BUG:|WARNING:|Oops|Kernel panic|NETDEV WATCHDOG|Out of memory)'
@@ -147,17 +134,12 @@ FAIL=0
 
 for ((b = 1; b <= BOOTS; b++)); do
 	for i in "${!TREES[@]}"; do
-	for v in "${!VNAMES[@]}"; do
-		label=${LABELS[$i]}${VNAMES[$v]:+-${VNAMES[$v]}}
-		name=$label-$b
-		# --qemu-opts=..., as vng takes a value starting with - for an option
-		qopts=()
-		[ -n "${VOPTS[$v]}" ] && qopts=("--qemu-opts=${VOPTS[$v]}")
-		echo "=== boot $b/$BOOTS: $label (${TREES[$i]}${VOPTS[$v]:+, qemu ${VOPTS[$v]}})"
+		name=${LABELS[$i]}-$b
+		echo "=== boot $b/$BOOTS: ${LABELS[$i]} (${TREES[$i]})"
 		(cd "${TREES[$i]}" &&
 		 "${PIN_CMD[@]}" vng --verbose --cpus "$CPUS" "${PIN_ARGS[@]}" --memory "$MEMORY" \
-			"${qopts[@]}" --rwdir "$OUT" --append "panic=5 loglevel=5" \
-			--exec "$DIR/veth_bench.sh --label $label --csv $CSV$ARGS") \
+			--rwdir "$OUT" --append "panic=5 loglevel=5" \
+			--exec "$DIR/veth_bench.sh --label ${LABELS[$i]} --csv $CSV$ARGS") \
 			2>&1 | tee "$OUT/$name.log"
 		rc=${PIPESTATUS[0]}
 		# --verbose puts the console, warnings and worse, into the log
@@ -166,7 +148,6 @@ for ((b = 1; b <= BOOTS; b++)); do
 			FAIL=1
 		fi
 		[ "$rc" -eq 0 ] || { echo "boot failed (rc=$rc)"; FAIL=1; }
-	done
 	done
 done
 
