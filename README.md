@@ -65,9 +65,13 @@ sets no socket buffer by default, so a UDP socket gets
 small skbs, the size of the ring alone. A single UDP stream then rarely
 fills the ring and measures the socket limit instead. `--sockbuf BYTES`
 raises `net.core.wmem_max` and `rmem_max` to BYTES and passes `-w BYTES`
-to iperf3, which sets the send and receive buffers of both ends; the
-kernel doubles the value. With TCP, `-w` also turns off the buffer
-autotuning. pktgen skbs have no socket and are not affected.
+to the UDP runs of iperf3, which sets the send and receive buffers of
+both ends; the kernel doubles the value. TCP keeps its default buffers:
+`-w` would turn off their autotuning. In first runs with one TCP
+stream, threaded NAPI and fq_codel, the series in
+[veth-txq-wake/](veth-txq-wake/) gained about 10% with 8 MiB, against
+50-90% with the default buffers. pktgen skbs have no socket and are not
+affected.
 
 At the end of every benchmark and iperf run the peer's NAPI is deleted and
 re-added under a pktgen flood (GRO off and on, peer down and up), and ping

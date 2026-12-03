@@ -22,9 +22,10 @@
 # limit_min to 100000 packets, so that BQL counts but never stops the txq.
 #
 # --proto limits --iperf to TCP or UDP. --sockbuf raises the socket buffer
-# limits net.core.wmem_max and rmem_max and gives every iperf3 socket
+# limits net.core.wmem_max and rmem_max and gives every iperf3 UDP socket
 # buffers of that size (iperf3 -w). Without it iperf3 keeps the defaults,
-# where a single UDP stream rarely fills the ring.
+# where a single UDP stream rarely fills the ring. TCP keeps its default
+# buffers and their autotuning, which -w would turn off.
 #
 # --queues N gives the pair N queues, an mq root with --qdisc per queue and
 # one pktgen thread per queue. XPS sends each pktgen thread through a txq
@@ -102,7 +103,7 @@ Usage: $0 [options]
   --iperf             iperf3 throughput instead of pktgen
   --proto "P ..."     iperf3 protocols, tcp and/or udp (default "$PROTO")
   --sockbuf BYTES     raise net.core.wmem_max and rmem_max to BYTES and
-                      use iperf3 -w BYTES (the kernel doubles it)
+                      use iperf3 -w BYTES for UDP (the kernel doubles it)
   --stress            stress check instead of benchmark
   --summary FILE      print the averages of a CSV file and exit
 EOF
@@ -803,8 +804,8 @@ iperf_one() {
 	dmesg_mark
 	for proto in $PROTO; do
 		opts=
-		[ $proto = udp ] && opts="-u -b 0 -l 64"
-		[ -n "$SOCKBUF" ] && opts="$opts -w $SOCKBUF"
+		# -w only for UDP, as it turns off the autotuning of TCP
+		[ $proto = udp ] && opts="-u -b 0 -l 64${SOCKBUF:+ -w $SOCKBUF}"
 		rq0=$(qdisc_requeues)
 		pids=()
 		rm -f "$TMP"/out*
@@ -1010,6 +1011,6 @@ if [ -n "$SOCKBUF" ]; then
 fi
 
 [ "$MODE" = stress ] && PIN=0
-echo "kernel $(uname -r), $(nproc) CPUs, $QDISC, ${DURATION}s per run, pinning $([ "$PIN" -eq 1 ] && echo on || echo off)${SOCKBUF:+, socket buffers $SOCKBUF}, nrules $NRULES, coal_usecs $COAL_USECS"
+echo "kernel $(uname -r), $(nproc) CPUs, $QDISC, ${DURATION}s per run, pinning $([ "$PIN" -eq 1 ] && echo on || echo off)${SOCKBUF:+, UDP socket buffers $SOCKBUF}, nrules $NRULES, coal_usecs $COAL_USECS"
 $MODE
 exit $FAIL
