@@ -474,12 +474,14 @@ trace_rearm() {
 # without a fork.
 tsamplers_start() {
 	local f=queues/tx-0/tx_timeout
-	local s='exec 9<>"$1"; while :; do read -r _ < "$2"; read -r -t 0.001 -u 9 _; done'
+	local s='exec 9<>"$1"; while read -r _ < "$2"; do read -r -t 0.001 -u 9 _; done 2> /dev/null'
 
 	[ -p "$TMP/tick" ] || mkfifo "$TMP/tick"
 	taskset -c $CPU_TRACE bash -c "$s" - "$TMP/tick" "/sys/class/net/$A/$f" &
 	TSAMPLERS=$!
-	nsx taskset -c $CPU_TRACE bash -c "$s" - "$TMP/tick" "/sys/class/net/$B/$f" &
+	# Not nsx: as a function it forks, and kill $! would leave the sampler
+	# running after the run.
+	ip netns exec "$NS" taskset -c $CPU_TRACE bash -c "$s" - "$TMP/tick" "/sys/class/net/$B/$f" &
 	TSAMPLERS="$TSAMPLERS $!"
 }
 
