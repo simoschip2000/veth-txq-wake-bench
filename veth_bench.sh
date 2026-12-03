@@ -12,9 +12,10 @@
 #
 # Every combination of --napi mode, --nrules and --coal-usecs is run
 # --runs times and gives one result line. --iperf measures iperf3 TCP and
-# 64 byte UDP throughput instead, with noqueue in softirq NAPI and with
-# --qdisc in each --napi mode. At the end of every run the peer's NAPI is
-# deleted and re-added under traffic, and ping must still get through.
+# 64 byte UDP throughput instead, with noqueue in softirq NAPI (or in the
+# modes of --noqueue-napi) and with --qdisc in each --napi mode, as far as
+# --napi has them. At the end of every run the peer's NAPI is deleted and
+# re-added under traffic, and ping must still get through.
 #
 # --nrules N puts N iptables rules into the peer netns, which slows down
 # the consumer. --coal-usecs sets the BQL coal_usecs of every txq, in a
@@ -44,6 +45,7 @@ exec 2>&1
 DURATION=20
 QDISC=fq_codel
 NAPI="threaded softirq"
+NOQUEUE_NAPI=softirq
 NRULES=0
 COAL_USECS=-
 # limit_min for --coal-usecs off. veth counts BQL in packets, and the ring
@@ -89,6 +91,9 @@ Usage: $0 [options]
   --duration SEC      traffic time per run (default $DURATION)
   --qdisc NAME        qdisc on both ends (default $QDISC)
   --napi "MODE ..."   threaded and/or softirq NAPI (default "$NAPI")
+  --noqueue-napi "MODE ..."
+                      NAPI modes of the noqueue runs of --iperf, among
+                      those of --napi (default "$NOQUEUE_NAPI")
   --nrules "N ..."    iptables rules in the peer netns (default $NRULES)
   --coal-usecs "C .." BQL coal_usecs: a number, - for the kernel default
                       or off for no BQL limit (default $COAL_USECS)
@@ -850,7 +855,7 @@ iperf_one() {
 }
 
 iperf() {
-	local r c nr cu
+	local r c nr cu n cases
 
 	command -v iperf3 >/dev/null || die "iperf3 not found"
 	probe_coal
@@ -858,8 +863,13 @@ iperf() {
 	# shellcheck disable=SC2059
 	printf "$IPERF_FMT" kernel qdisc q s napi proto nrules coal run Mbit/s \
 		"tx Mbit/s" lost% retr requeues "avg ms" "p99 ms" loss% lim50 inf50
+	cases=()
+	for n in $NOQUEUE_NAPI; do
+		cases+=("noqueue $n")
+	done
+	cases+=("$QDISC softirq" "$QDISC threaded")
 	for ((r = 1; r <= RUNS; r++)); do
-		for c in "noqueue softirq" "$QDISC softirq" "$QDISC threaded"; do
+		for c in "${cases[@]}"; do
 			[[ " $NAPI " == *" ${c#* } "* ]] || continue
 			for nr in $NRULES; do
 				if [ "${c% *}" = noqueue ]; then
@@ -939,6 +949,7 @@ while [ $# -gt 0 ]; do
 	--duration)	DURATION=$2; shift ;;
 	--qdisc)	QDISC=$2; shift ;;
 	--napi)		NAPI=$2; shift ;;
+	--noqueue-napi)	NOQUEUE_NAPI=$2; shift ;;
 	--nrules)	NRULES=$2; shift ;;
 	--coal-usecs)	COAL_USECS=$2; shift ;;
 	--runs)		RUNS=$2; shift ;;
@@ -962,6 +973,12 @@ for n in $NAPI; do
 	case $n in
 	threaded|softirq) ;;
 	*) die "--napi: unknown mode $n" ;;
+	esac
+done
+for n in $NOQUEUE_NAPI; do
+	case $n in
+	threaded|softirq) ;;
+	*) die "--noqueue-napi: unknown mode $n" ;;
 	esac
 done
 for p in $PROTO; do

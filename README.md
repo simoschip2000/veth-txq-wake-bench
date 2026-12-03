@@ -36,8 +36,9 @@ It has three modes:
 - benchmark (default): pktgen flood with threaded and softirq NAPI,
   goodput, ping RTT, qdisc drops and requeues
 - `--iperf`: iperf3 TCP and 64 byte UDP throughput with noqueue in
-  softirq NAPI and with the qdisc in softirq and threaded NAPI. Also the
-  sender rate, UDP loss, TCP retransmits and ping RTT
+  softirq NAPI (`--noqueue-napi` for other modes) and with the qdisc in
+  softirq and threaded NAPI. Also the sender rate, UDP loss, TCP
+  retransmits and ping RTT
 - `--stress`: qdisc, channel, NAPI and BQL `coal_usecs` changes under
   traffic, then link deletion with packets in flight
 
