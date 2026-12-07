@@ -367,6 +367,28 @@ rxq_packets() {
 		awk '/rx_queue_[0-9]+_xdp_packets:/ { printf "%s%s", s, $2; s = " " }'
 }
 
+# NAPI polls, cut polls and packets of the peer's rx queues so far, summed.
+# Prints nothing on kernels without the DEBUG poll counters.
+poll_counts() {
+	nsx ethtool -S "$B" 2>/dev/null |
+		awk '/rx_queue_[0-9]+_polls:/ { p += $2; n = 1 }
+		     /rx_queue_[0-9]+_poll_cuts:/ { c += $2 }
+		     /rx_queue_[0-9]+_xdp_packets:/ { k += $2 }
+		     END { if (n) print p, c, k }'
+}
+
+# usage: poll_report <counts before> <counts after> <run>, one "polls:" line
+poll_report() {
+	local p0 c0 k0 p1 c1 k1
+
+	[ -n "$1" ] && [ -n "$2" ] || return 0
+	read -r p0 c0 k0 <<< "$1"
+	read -r p1 c1 k1 <<< "$2"
+	awk -v p=$((p1 - p0)) -v c=$((c1 - c0)) -v k=$((k1 - k0)) -v r="$3" 'BEGIN {
+		printf "polls: %s polls %d cuts %d cut%% %.2f pkts/poll %.1f\n",
+			r, p, c, p ? 100 * c / p : 0, p ? k / p : 0 }'
+}
+
 # usage: rxq_check <packets before> <packets after>, per rx queue. Notes a
 # queue with less than half the packets of the busiest one.
 rxq_check() {
@@ -652,7 +674,7 @@ BENCH_FMT="%-20s %-9s %2s %-8s %6s %5s %4s %10s %8s %8s %6s %10s %9s %6s %6s %6s
 
 # usage: run_one <run> <threaded|softirq> <nrules> <coal_usecs>
 run_one() {
-	local rx0 rx1 t0 t1 pps dr0 drops rq0 requeues coal qp0 qp1
+	local rx0 rx1 t0 t1 pps dr0 drops rq0 requeues coal qp0 qp1 pc0 pc1
 
 	setup "$QUEUES" "$2" "$3" "$4"
 	pktgen_xps
@@ -662,6 +684,7 @@ run_one() {
 	sleep 1
 	# Everything over the same --duration, without the start
 	sampler_start
+	pc0=$(poll_counts)
 	rx0=$(nsx cat /sys/class/net/$B/statistics/rx_packets)
 	[ "$QUEUES" -gt 1 ] && qp0=$(rxq_packets)
 	t0=$(date +%s%N)
@@ -671,6 +694,7 @@ run_one() {
 	ping_wait
 	rx1=$(nsx cat /sys/class/net/$B/statistics/rx_packets)
 	t1=$(date +%s%N)
+	pc1=$(poll_counts)
 	drops=$(qdisc_drops)
 	requeues=$(qdisc_requeues)
 	sampler_stop
@@ -688,6 +712,7 @@ run_one() {
 	printf "$BENCH_FMT" "$LABEL" "$QDISC" "$QUEUES" "$2" "$3" "$coal" "$1" \
 		"$pps" "${RTT_AVG:--}" "${RTT_P99:--}" "${LOSS:--}" "${drops:--}" \
 		"${requeues:--}" "${LIM50:--}" "${LIM95:--}" "${INF50:--}" "${INF95:--}"
+	poll_report "$pc0" "$pc1" "$LABEL $QDISC $2 $3 coal $coal"
 	[ -n "$CSV" ] && echo "$LABEL,$QDISC,$QUEUES,$2,$3,$coal,$1,$BOOT,$pps,$RTT_AVG,$RTT_P99,$LOSS,$drops,$requeues,$LIM50,$LIM95,$INF50,$INF95" >> "$CSV"
 	return 0
 }
@@ -786,7 +811,7 @@ IPERF_FMT="%-20s %-9s %2s %2s %-8s %-5s %6s %5s %4s %10s %10s %6s %6s %9s %8s %8
 # thread of that queue. The replies take the same queue back from the
 # server's CPU.
 iperf_one() {
-	local proto opts mbps tx lost retr rq0 requeues i pin res pids coal
+	local proto opts mbps tx lost retr rq0 requeues i pin res pids coal pc0 pc1
 
 	setup "$QUEUES" "$3" "$4" "$5" "$2"
 	coal=$(get_coal "$5")
@@ -814,6 +839,7 @@ iperf_one() {
 		rq0=$(qdisc_requeues)
 		pids=()
 		rm -f "$TMP"/out*
+		pc0=$(poll_counts)
 		sampler_start
 		ping_start "$DURATION"
 		for ((i = 0; i < STREAMS; i++)); do
@@ -826,6 +852,7 @@ iperf_one() {
 		done
 		wait "${pids[@]}"
 		ping_wait
+		pc1=$(poll_counts)
 		sampler_stop
 		ping_stats
 		bql_stats
@@ -846,6 +873,7 @@ iperf_one() {
 			"$4" "$coal" "$1" "${mbps:--}" "${tx:--}" "${lost:--}" \
 			"${retr:--}" "${requeues:--}" "${RTT_AVG:--}" "${RTT_P99:--}" \
 			"${LOSS:--}" "${LIM50:--}" "${INF50:--}"
+		poll_report "$pc0" "$pc1" "$LABEL $2 $3 $4 $proto coal $coal"
 		[ -n "$CSV" ] && echo "$LABEL,$2,$QUEUES,$STREAMS,$3,$proto,$4,$coal,$1,$BOOT,$mbps,$tx,$lost,$retr,$requeues,$RTT_AVG,$RTT_P99,$LOSS,$LIM50,$LIM95,$INF50,$INF95" >> "$CSV"
 	done
 	end_checks
