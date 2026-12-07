@@ -29,7 +29,8 @@ while [ ! -e "$Q/stop" ]; do
 	mv "$job" "$Q/done/$name.sh"
 	echo "queue: $(date +%T) start $name" >> "$Q/queue.log"
 	bash "$Q/done/$name.sh" > "$Q/$name.log" 2>&1
-	echo "queue: $(date +%T) end $name rc=$?" >> "$Q/queue.log"
+	rc=$?
+	echo "queue: $(date +%T) end $name rc=$rc" >> "$Q/queue.log"
 done
 rm -f "$Q/stop"
 echo "queue: $(date +%T) stopped" >> "$Q/queue.log"
