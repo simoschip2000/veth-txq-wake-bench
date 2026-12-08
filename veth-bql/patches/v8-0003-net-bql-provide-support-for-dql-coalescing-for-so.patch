@@ -1,8 +1,11 @@
-From f5dfc26c7179655b81a81dac57981ad0c538e76e Mon Sep 17 00:00:00 2001
+From 1b397c98e9f58e6b7b739d60700d9929dba94b29 Mon Sep 17 00:00:00 2001
 From: Simon Schippers <simon.schippers@tu-dortmund.de>
 Date: Fri, 6 Nov 2026 14:19:02 +0100
 Subject: [PATCH net-next v8 3/4] net: bql: provide support for dql coalescing
  for software interfaces
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 Make DQL completion coalescing usable by BQL.
 
@@ -20,6 +23,10 @@ Writing 0 to coal_usecs, or setting stall_thrs, also resets the step of
 dql_completed_batched() to 1, so that this takes effect right away and
 not only after the next flush.
 
+Co-developed-by: Jesper Dangaard Brouer <hawk@kernel.org>
+Signed-off-by: Jesper Dangaard Brouer <hawk@kernel.org>
+Co-developed-by: Jonas Köppeler <j.koeppeler@tu-berlin.de>
+Signed-off-by: Jonas Köppeler <j.koeppeler@tu-berlin.de>
 Signed-off-by: Simon Schippers <simon.schippers@tu-dortmund.de>
 ---
  .../ABI/testing/sysfs-class-net-queues        | 20 ++++++

@@ -8,7 +8,7 @@ interfaces:
 3. net: bql: provide support for dql coalescing for software interfaces
 4. veth: implement Byte Queue Limits (BQL) for latency reduction
 
-`patches/` holds version 8, on net-next d5cf954cebe4. Version 7, the
+`patches/` holds version 8, on net-next 32f501970f1d. Version 7, the
 previous one on the list, is at
 <https://lore.kernel.org/netdev/20260612083530.1650245-1-hawk@kernel.org/>.
 
@@ -32,10 +32,9 @@ slow down the consumer:
       pktgen, 100 rules            0.38 ms  0.44 ms    0.19 ms  0.25 ms
       two UDP streams, 100 rules   0.61 ms  0.69 ms    0.30 ms  0.68 ms
 
-pktgen and the two streams lose at most 1.7% throughput with rules, and
-the goodput of the single stream stays at about 9.8 Mbit/s. With softirq
-NAPI the consumer runs on the producer's CPU, and BQL lowers the RTT avg
-at 1000 rules from 6.0 to 3.7 ms.
+pktgen and the two streams lose at most 1.7% throughput with rules. With
+softirq NAPI the consumer runs on the producer's CPU, and BQL lowers the
+RTT avg at 1000 rules from 6.0 to 3.7 ms.
 
 Without rules, pktgen loses 2.1 +-0.4% packets/s with threaded and
 1.6 +-0.3% with softirq NAPI (95% confidence intervals), about as much as
@@ -67,6 +66,11 @@ passed.
 
 BASE is a build of net-next d5cf954cebe4 and V8 adds the series, both
 from the same config with iptables.
+
+The series was rebased onto 32f501970f1d after the runs, without
+conflicts and with no changes to the files it touches in between. A
+build of the rebased series passed a smoke run of the UDP flood at 3500
+rules.
 
 ## Earlier versions
 

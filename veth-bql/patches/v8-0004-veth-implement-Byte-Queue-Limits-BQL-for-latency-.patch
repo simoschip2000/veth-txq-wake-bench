@@ -1,8 +1,11 @@
-From 5f1cf58f6a16b6e8a90da7f84f4db934be808c1e Mon Sep 17 00:00:00 2001
+From 6a6f93e02a3f61a38bf7b6759e1506e3b3d57530 Mon Sep 17 00:00:00 2001
 From: Simon Schippers <simon.schippers@tu-dortmund.de>
 Date: Thu, 6 Aug 2026 16:28:28 +0200
 Subject: [PATCH net-next v8 4/4] veth: implement Byte Queue Limits (BQL) for
  latency reduction
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 Since commit dc82a33297fc ("veth: apply qdisc backpressure on full
 ptr_ring to reduce TX drops") a qdisc on veth gets backpressure, but only
@@ -49,10 +52,9 @@ down the consumer, and ping measures the RTT through the same qdisc:
   pktgen, 100 rules                0.38 ms  0.44 ms    0.19 ms  0.25 ms
   two UDP streams, 100 rules       0.61 ms  0.69 ms    0.30 ms  0.68 ms
 
-pktgen and the two streams lose at most 1.7% throughput with rules, and
-the goodput of the single stream stays at about 9.8 Mbit/s. With softirq
-NAPI the consumer runs on the producer's CPU, and BQL lowers the RTT
-avg at 1000 rules from 6.0 to 3.7 ms.
+pktgen and the two streams lose at most 1.7% throughput with rules. With
+softirq NAPI the consumer runs on the producer's CPU, and BQL lowers the
+RTT avg at 1000 rules from 6.0 to 3.7 ms.
 
 Without rules the limit grows beyond the 256 ring entries, so the txq
 is mostly stopped by a full ring rather than by BQL, and the queue does
@@ -63,6 +65,10 @@ cost of the accounting. iperf3 throughput with one or two streams drops
 by at most 2.7%, and noqueue, which does not use BQL, changes by up to
 1.6%.
 
+Co-developed-by: Jesper Dangaard Brouer <hawk@kernel.org>
+Signed-off-by: Jesper Dangaard Brouer <hawk@kernel.org>
+Co-developed-by: Jonas Köppeler <j.koeppeler@tu-berlin.de>
+Signed-off-by: Jonas Köppeler <j.koeppeler@tu-berlin.de>
 Signed-off-by: Simon Schippers <simon.schippers@tu-dortmund.de>
 ---
  drivers/net/veth.c | 103 +++++++++++++++++++++++++++++++++++++--------

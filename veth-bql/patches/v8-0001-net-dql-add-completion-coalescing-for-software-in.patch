@@ -1,8 +1,11 @@
-From dd1625113f387621ccac44f35ca59afd1b1d2b37 Mon Sep 17 00:00:00 2001
+From f7f16308b29796f6384f6973180853adf1fa109b Mon Sep 17 00:00:00 2001
 From: Simon Schippers <simon.schippers@tu-dortmund.de>
 Date: Fri, 6 Nov 2026 14:17:57 +0100
 Subject: [PATCH net-next v8 1/4] net: dql: add completion coalescing for
  software interfaces
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 Software interfaces like veth or tun have no completion interrupt and
 complete packets one at a time. DQL sizes the limit from how much completes
@@ -19,14 +22,14 @@ a queue stopped by BQL has more than limit in flight, so its last
 completion always flushes.
 
 The inline part of dql_completed_batched() runs per object and only adds
-to coal_pending while the batch stays within a step and within limit. It
-touches coal_step_shift, coal_pending and limit, all in the completion
-cache line, and neither the clock nor jiffies. When the batch crosses a
-step, the out-of-line __dql_completed_batched() reads the clock and
-flushes if the window has elapsed, so the window is noticed up to one
-step late. After a flush it sets the step to a power of two between
-limit/16 and limit/8, as the limit only changes there. A coarser step
-was not measurably faster but raised the limit.
+to coal_pending while the batch stays within a step, a power of two
+between limit/16 and limit/8 objects, and within limit. It touches
+coal_step_shift, coal_pending and limit, all in the completion cache
+line, and neither the clock nor jiffies. When the batch crosses a step,
+the out-of-line __dql_completed_batched() reads the clock and flushes if
+the window has elapsed, so the window is noticed up to one step late.
+The step is recomputed after each flush, as the limit only changes
+there. A coarser step was not measurably faster but raised the limit.
 
 Without a window the step is 1, so every completion is flushed. With
 stall detection it is 1 as well, and held-back completions update
@@ -55,14 +58,18 @@ when a stall is detected. A flush reads stall_thrs from that line, where
 dql_completed() reads num_queued anyway. sizeof(struct dql) is
 unchanged.
 
+Co-developed-by: Jesper Dangaard Brouer <hawk@kernel.org>
+Signed-off-by: Jesper Dangaard Brouer <hawk@kernel.org>
+Co-developed-by: Jonas Köppeler <j.koeppeler@tu-berlin.de>
+Signed-off-by: Jonas Köppeler <j.koeppeler@tu-berlin.de>
 Signed-off-by: Simon Schippers <simon.schippers@tu-dortmund.de>
 ---
- include/linux/dynamic_queue_limits.h | 51 +++++++++++++++++--
- lib/dynamic_queue_limits.c           | 76 ++++++++++++++++++++++++++++
- 2 files changed, 124 insertions(+), 3 deletions(-)
+ include/linux/dynamic_queue_limits.h | 49 ++++++++++++++++--
+ lib/dynamic_queue_limits.c           | 77 ++++++++++++++++++++++++++++
+ 2 files changed, 123 insertions(+), 3 deletions(-)
 
 diff --git a/include/linux/dynamic_queue_limits.h b/include/linux/dynamic_queue_limits.h
-index 808b1a5102e7c..549d6a6e9aba4 100644
+index 808b1a5102e7c..54daf9e6b88cb 100644
 --- a/include/linux/dynamic_queue_limits.h
 +++ b/include/linux/dynamic_queue_limits.h
 @@ -25,6 +25,8 @@
@@ -119,7 +126,7 @@ index 808b1a5102e7c..549d6a6e9aba4 100644
  /* Populate the bitmap to be processed later in dql_check_stall() */
  static inline void dql_queue_stall(struct dql *dql)
  {
-@@ -152,6 +165,38 @@ static inline int dql_avail(const struct dql *dql)
+@@ -152,6 +165,36 @@ static inline int dql_avail(const struct dql *dql)
  /* Record number of completed objects and recalculate the limit. */
  void dql_completed(struct dql *dql, unsigned int count);
  
@@ -140,11 +147,9 @@ index 808b1a5102e7c..549d6a6e9aba4 100644
 +	unsigned int old = dql->coal_pending;
 +	unsigned int pending = old + count;
 +
-+	/* Only add to the batch until it crosses a step of
-+	 * 1 << ->coal_step_shift objects, so that the window is checked once
-+	 * per step and may be noticed up to one step late. More than ->limit
-+	 * pending always takes the slow path, which flushes, as the queue may
-+	 * be stopped.
++	/* Read the clock in __dql_completed_batched() only once per step of
++	 * limit/16 to limit/8 objects, to save cycles. More than ->limit
++	 * pending always goes there and flushes, as the queue may be stopped.
 +	 */
 +	if (likely((old >> shift) == (pending >> shift) &&
 +		   pending <= dql->limit)) {
@@ -159,7 +164,7 @@ index 808b1a5102e7c..549d6a6e9aba4 100644
  void dql_reset(struct dql *dql);
  
 diff --git a/lib/dynamic_queue_limits.c b/lib/dynamic_queue_limits.c
-index acef6a35ba3dd..c53045ba9d287 100644
+index acef6a35ba3dd..78107b4c7866b 100644
 --- a/lib/dynamic_queue_limits.c
 +++ b/lib/dynamic_queue_limits.c
 @@ -10,6 +10,7 @@
@@ -170,7 +175,7 @@ index acef6a35ba3dd..c53045ba9d287 100644
  #include <trace/events/napi.h>
  
  #define POSDIFF(A, B) ((int)((A) - (B)) > 0 ? (A) - (B) : 0)
-@@ -187,6 +188,78 @@ void dql_completed(struct dql *dql, unsigned int count)
+@@ -187,6 +188,79 @@ void dql_completed(struct dql *dql, unsigned int count)
  }
  EXPORT_SYMBOL(dql_completed);
  
@@ -181,7 +186,8 @@ index acef6a35ba3dd..c53045ba9d287 100644
 +#define DQL_COAL_NS_TO_USECS_SHIFT	10
 +
 +/* Slow path of dql_completed_batched(), for a batch of @pending objects that
-+ * crossed a step or holds more than ->limit objects
++ * crossed a step of limit/16 to limit/8 objects or holds more than ->limit
++ * objects
 + */
 +bool __dql_completed_batched(struct dql *dql, unsigned int pending)
 +{
@@ -249,7 +255,7 @@ index acef6a35ba3dd..c53045ba9d287 100644
  void dql_reset(struct dql *dql)
  {
  	/* Reset all dynamic values */
-@@ -200,6 +273,8 @@ void dql_reset(struct dql *dql)
+@@ -200,6 +274,8 @@ void dql_reset(struct dql *dql)
  	dql->prev_ovlimit = 0;
  	dql->lowest_slack = UINT_MAX;
  	dql->slack_start_time = jiffies;
@@ -258,7 +264,7 @@ index acef6a35ba3dd..c53045ba9d287 100644
  
  	dql->last_reap = jiffies;
  	dql->history_head = jiffies / BITS_PER_LONG;
-@@ -213,6 +288,7 @@ void dql_init(struct dql *dql, unsigned int hold_time)
+@@ -213,6 +289,7 @@ void dql_init(struct dql *dql, unsigned int hold_time)
  	dql->min_limit = 0;
  	dql->slack_hold_time = hold_time;
  	dql->stall_thrs = 0;

@@ -1,4 +1,4 @@
-From 924bd6d3a043bb9dca475c21b3b10e2c794d8a02 Mon Sep 17 00:00:00 2001
+From 0054a7d612a413f602d5240a122d65dcb1f6e383 Mon Sep 17 00:00:00 2001
 From: Jesper Dangaard Brouer <hawk@kernel.org>
 Date: Thu, 6 Aug 2026 16:22:00 +0200
 Subject: [PATCH net-next v8 2/4] net: add dev->bql flag to allow BQL sysfs for
