@@ -1,4 +1,4 @@
-From 6a6f93e02a3f61a38bf7b6759e1506e3b3d57530 Mon Sep 17 00:00:00 2001
+From 508752b02984820f44ef6da543770d82aa5a3fb0 Mon Sep 17 00:00:00 2001
 From: Simon Schippers <simon.schippers@tu-dortmund.de>
 Date: Thu, 6 Aug 2026 16:28:28 +0200
 Subject: [PATCH net-next v8 4/4] veth: implement Byte Queue Limits (BQL) for
@@ -64,6 +64,9 @@ much as with a limit_min so high that BQL only counts. So this is the
 cost of the accounting. iperf3 throughput with one or two streams drops
 by at most 2.7%, and noqueue, which does not use BQL, changes by up to
 1.6%.
+
+The benchmark and the commands for these runs are at
+https://github.com/simoschip2000/veth-txq-wake-bench/tree/main/veth-bql
 
 Co-developed-by: Jesper Dangaard Brouer <hawk@kernel.org>
 Signed-off-by: Jesper Dangaard Brouer <hawk@kernel.org>
